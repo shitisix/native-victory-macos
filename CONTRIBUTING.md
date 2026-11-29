@@ -17,7 +17,8 @@ Do not weaken the check.
   opening a duplicate.
 - One problem per issue. Use a form (visual defect, crash, measurement, idea); blank issues are off.
 - Give the commit (`git rev-parse --short HEAD`), every `VICTORY_*` switch set, the console profile, and the Mac
-  (chip, memory, macOS).
+  (chip, memory, macOS). `scripts/report.sh <victory.log> [--profile <dir>]` prints all of that plus the stats,
+  refused shaders and crash offset, with paths, names and dumps dropped. Paste its output, not the log.
 - Evidence is numbers and log lines: frame times, refused shader hashes and counts, oracle verdicts, crash address.
   No screenshots or recordings of game content, no game files, no shader code from the game.
 - Say what you measured and what you only suspect. A hypothesis is welcome when it is marked as one.

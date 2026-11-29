@@ -17,7 +17,7 @@ body:
     id: numbers
     attributes:
       label: Numbers per arm
-      description: One line per run (ms per frame, ms per 1,000 list commands, crash or not), and the median. At least 3 runs per arm when the gain is under 15 %.
+      description: One line per run (ms per frame, ms per 1,000 list commands, crash or not), and the median. At least 3 runs per arm when the gain is under 15 %. Paste the output of scripts/report.sh, not the log.
     validations: {required: true}
   - type: textarea
     id: method

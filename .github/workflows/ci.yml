@@ -57,6 +57,8 @@ jobs:
         run: /bin/bash tools/macos/run-summary.sh --self-test
       - name: Corpus sweep comparison self-test (Bash 3.2)
         run: /bin/bash tools/corpus/compare.sh --self-test
+      - name: Issue report script test (Bash 3.2)
+        run: /bin/bash scripts/report_test.sh
 
   build-test:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-approved'

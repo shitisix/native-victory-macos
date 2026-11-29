@@ -29,7 +29,7 @@ body:
     id: report
     attributes:
       label: Crash report summary
-      description: The signal, the faulting image offset, the pool and offset the report names. Paste the few lines, not the log, and nothing that contains game bytes.
+      description: The signal, the faulting image offset, the pool and offset the report names. Paste the output of scripts/report.sh, not the log, and nothing that contains game bytes.
     validations: {required: true}
   - type: checkboxes
     id: rules
