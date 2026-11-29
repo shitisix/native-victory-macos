@@ -5,7 +5,7 @@
 use super::{Pool, fixture, host, run};
 use crate::native::Host;
 use crate::native::list::NativeList;
-use std::rc::Rc;
+use std::sync::Arc;
 use victory_backend::resources::*;
 use victory_metal::metal::Metal;
 
@@ -49,8 +49,8 @@ const STREAMS: [VertexStream; 1] = [VertexStream {
 struct Rig {
     h: Host,
     pool: Pool,
-    vheap: Rc<crate::native::list::NativeHeap<Metal>>,
-    sheap: Rc<crate::native::list::NativeHeap<Metal>>,
+    vheap: Arc<crate::native::list::NativeHeap<Metal>>,
+    sheap: Arc<crate::native::list::NativeHeap<Metal>>,
     _slots: (Vec<u32>, Vec<u32>),
 }
 
@@ -90,7 +90,7 @@ impl Rig {
         depth: Option<Format>,
         color_state: &[ColorState],
         configure: impl FnOnce(&mut RenderPipelineDesc<'_>),
-    ) -> Rc<<Metal as GraphicsBackend>::RenderPipeline> {
+    ) -> Arc<<Metal as GraphicsBackend>::RenderPipeline> {
         let (vs, ps) = (fixture("tri_vs"), fixture("tri_ps"));
         let mut desc = RenderPipelineDesc {
             vs: &vs,
@@ -109,7 +109,7 @@ impl Rig {
         self.h.render_pipeline(&desc).unwrap()
     }
 
-    fn target(&self, format: Format, depth: bool) -> Rc<<Metal as ResourceBackend>::Texture> {
+    fn target(&self, format: Format, depth: bool) -> Arc<<Metal as ResourceBackend>::Texture> {
         let mut d = TextureDesc::d2(format, W, W);
         d.render_target = true;
         let _ = depth;
@@ -120,8 +120,8 @@ impl Rig {
     /// `pso`, with whatever `state` sets first.
     fn list(
         &self,
-        color: &Rc<<Metal as ResourceBackend>::Texture>,
-        depth: Option<&Rc<<Metal as ResourceBackend>::Texture>>,
+        color: &Arc<<Metal as ResourceBackend>::Texture>,
+        depth: Option<&Arc<<Metal as ResourceBackend>::Texture>>,
         clear: [f32; 4],
     ) -> NativeList<Metal> {
         let mut l = NativeList::default();
@@ -140,7 +140,7 @@ impl Rig {
     fn draw(
         &self,
         l: &mut NativeList<Metal>,
-        pso: &Rc<<Metal as GraphicsBackend>::RenderPipeline>,
+        pso: &Arc<<Metal as GraphicsBackend>::RenderPipeline>,
         at: usize,
         verts: &[Vertex],
     ) {
@@ -150,7 +150,7 @@ impl Rig {
         l.draw_instanced(verts.len() as u32, 1, 0, 0).unwrap();
     }
 
-    fn read(&self, color: &Rc<<Metal as ResourceBackend>::Texture>) -> Vec<u8> {
+    fn read(&self, color: &Arc<<Metal as ResourceBackend>::Texture>) -> Vec<u8> {
         let mut out = vec![0u8; W * W * 4];
         self.h.backend.read_texture(color, 0, 0, &mut out, W * 4, 0);
         out
@@ -303,7 +303,7 @@ fn stencil_test_and_reference_are_applied() {
 }
 
 /// A colour target smaller than its depth target (a 1920x1080 target over a 3840x2160 depth
-/// buffer in GTA VI's story load) draws into the area both cover, as the console does, with a
+/// buffer in the game's story load) draws into the area both cover, as the console does, with a
 /// scissor of the whole depth target. The pass used to be refused, and the whole piece with it.
 #[test]
 fn a_depth_target_larger_than_the_colour_target_still_draws() {

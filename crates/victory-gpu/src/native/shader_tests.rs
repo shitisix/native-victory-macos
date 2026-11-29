@@ -75,7 +75,7 @@ fn compute_pipelines_are_cached_by_the_content_of_their_dxil() {
     let (Pipe::Compute(a), Pipe::Compute(b)) = (first, again) else {
         panic!("not made: {:?}", t.shaders)
     };
-    assert!(std::rc::Rc::ptr_eq(&a, &b));
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
     assert_eq!((t.shaders.pipelines, t.shaders.cached), (1, 1));
     assert_eq!(a.threads, [64, 1, 1]);
     let other = host_shader(HwStage::Cs, read("tests/fixtures/heap_rw.dxil"));

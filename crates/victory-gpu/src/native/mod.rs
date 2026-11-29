@@ -22,16 +22,28 @@ macro_rules! env_set {
 }
 
 pub mod addr;
+#[cfg(target_os = "macos")]
+pub(crate) mod arena;
+pub mod capture;
 pub mod console_state;
 pub(crate) mod descriptor_trace;
 pub mod descriptors;
+pub mod digest;
+pub mod dump;
 #[cfg(target_os = "macos")]
 pub(crate) mod glue;
 pub mod host;
+pub mod write_ledger;
 pub mod list;
 pub mod memory;
+pub mod paths;
+#[cfg(target_os = "macos")]
+pub mod pipeline_list;
 pub mod shaders;
 pub mod state;
+pub(crate) mod texture_churn;
+pub(crate) mod uav_clear;
+pub mod ambient;
 pub mod textures;
 pub mod title;
 
@@ -40,7 +52,7 @@ pub type Host = host::NativeHost<victory_metal::metal::Metal>;
 
 #[cfg(target_os = "macos")]
 pub use glue::{
-    create_layer, frames_presented, last_frame, pool_observer, pools, set_event_hook, set_layer,
+    create_layer, describe, describe_writers, frames_presented, last_frame, pool_observer, pools, set_event_hook, set_layer,
     shader_stats,
 };
 

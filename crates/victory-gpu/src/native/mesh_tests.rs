@@ -6,7 +6,7 @@ use crate::native::list::{Binding, NativeList};
 use crate::native::shaders;
 use crate::native::state::Graphics;
 use crate::native::title::{Pipe, Title};
-use std::rc::Rc;
+use std::sync::Arc;
 use victory_backend::resources::{Format, GraphicsBackend, ResourceBackend, TextureDesc, Topology};
 use victory_metal::metal::Metal;
 use victory_shader::emit::HostShader;
@@ -39,14 +39,14 @@ pub(super) const TRIANGLE: &[u32] = &[
 ];
 
 /// Writes (1.0, 0.5, 0.5, 1.0) to mrt0.
-const RED: &[u32] = &[
+pub(super) const RED: &[u32] = &[
     0x7E00_02F2, // v_mov_b32 v0, 1.0
     0x7E02_02F0, // v_mov_b32 v1, 0.5
     0xF800_180F, 0x0001_0100, // exp mrt0 v0, v1, v1, v0 done vm
     0xBF81_0000, // s_endpgm
 ];
 
-fn translate(stage: HwStage, words: &[u32]) -> HostShader {
+pub(super) fn translate(stage: HwStage, words: &[u32]) -> HostShader {
     let mut meta = [0; 0x10];
     meta[12] = 0x40;
     translate_with(stage, words, &meta)
@@ -73,12 +73,28 @@ fn a_mesh_style_vertex_program_makes_a_mesh_pipeline() {
     assert_eq!(pso.mesh_threads(), Some([128, 1, 1]));
 }
 
+/// A mesh stage under a state that is not guessed (no vertex inputs, D3D12's defaults, the
+/// targets' formats) is a Metal mesh pipeline too, as `glue::described_pipe` makes stream mesh
+/// pipelines with `VICTORY_STREAM_PIPELINES=1`.
+#[test]
+fn a_mesh_stage_under_a_described_state_makes_a_mesh_pipeline() {
+    let ms = translate(HwStage::Vs, TRIANGLE);
+    let ps = translate(HwStage::Ps, RED);
+    let Some(mut t) = title() else { return };
+    let state = crate::native::console_state::graphics_state_for(&Graphics::default(), vec![Format::Rgba8Unorm], None);
+    assert!(!state.is_guessed());
+    let Pipe::Render(pso, _) = t.render_pipe(&ms, Some(&ps), &state, "described mesh") else {
+        panic!("{:?}", t.shaders);
+    };
+    assert_eq!(pso.mesh_threads(), Some([128, 1, 1]));
+}
+
 /// An 8x8 RGBA8 target cleared to black, `pso` and `binding` set on a list.
-fn list_into(
+pub(super) fn list_into(
     t: &Title<Metal>,
-    pso: &Rc<<Metal as GraphicsBackend>::RenderPipeline>,
-    binding: Option<Rc<Binding>>,
-) -> (Rc<Texture>, NativeList<Metal>) {
+    pso: &Arc<<Metal as GraphicsBackend>::RenderPipeline>,
+    binding: Option<Arc<Binding>>,
+) -> (Arc<Texture>, NativeList<Metal>) {
     let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 8, 8);
     desc.render_target = true;
     let color = t.host.texture(&desc).unwrap();
@@ -90,7 +106,7 @@ fn list_into(
     (color, list)
 }
 
-fn pixels(t: &Title<Metal>, color: &Texture) -> Vec<[u8; 4]> {
+pub(super) fn pixels(t: &Title<Metal>, color: &Texture) -> Vec<[u8; 4]> {
     let mut p = [0; 8 * 8 * 4];
     t.host.backend.read_texture(color, 0, 0, &mut p, 8 * 4, 0);
     p.chunks(4).map(|c| c.try_into().unwrap()).collect()
@@ -422,4 +438,51 @@ fn a_parameter_of_halves_only_reaches_the_pixel_program() {
     list.dispatch_mesh(1, 1, 1).unwrap();
     super::run(&t.host, &[&list]);
     assert!(pixels(&t, &color).iter().all(|p| *p == [128, 255, 128, 255]), "{:?}", pixels(&t, &color));
+}
+
+/// The library the converter writes for a mesh program is valid IR: the triangle program also
+/// exports the lane's number, a value of the run, as param0's two dwords, so each store of that
+/// output takes a cast or a 16-bit conversion made for it. The converter gathers the stores of
+/// one output into a vector at the first of them; with a value made between two stores the
+/// library used it before its definition ("Instruction does not dominate all uses" from
+/// `metal-as`, and compiler failures in Metal for larger programs). The library is taken apart
+/// with `metal-objdump` and put together again with `metal-as`, which verifies it. Skipped
+/// without the converter or those tools.
+#[test]
+fn a_converted_mesh_program_with_run_time_parameters_is_valid_ir() {
+    use std::process::Command;
+    let mut words = TRIANGLE.to_vec();
+    let at = words.iter().position(|&w| w == 0xF800_08CF).unwrap(); // before exp pos0
+    words.splice(at..at, [
+        0xF800_0203, 0x0000_0101, // exp param0 v1, v1
+    ]);
+    let ms = translate(HwStage::Vs, &words);
+    assert_eq!(ms.stage, HwStage::Ms);
+    let Ok(msc) = victory_metal::msc::Msc::try_open_default() else {
+        eprintln!("skipped: Metal Shader Converter not installed");
+        return;
+    };
+    let tool = |name: &str| {
+        let found = Command::new("xcrun").args(["-f", name]).output().ok()?;
+        found.status.success().then(|| String::from_utf8_lossy(&found.stdout).trim().to_owned())
+    };
+    let (Some(objdump), Some(assembler)) = (tool("metal-objdump"), tool("metal-as")) else {
+        eprintln!("skipped: no metal-objdump or metal-as (the Metal toolchain is not installed)");
+        return;
+    };
+    let layout = Binding::of(&ms).layout();
+    let (stage, lib) = msc.convert_with(&ms.dxil, None, layout.as_ref(), false, 0).unwrap();
+    assert_eq!(stage, victory_metal::msc::STAGE_MESH);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(path("mesh.metallib"), lib).unwrap();
+    let listing = Command::new(objdump).arg("--disassemble").arg(path("mesh.metallib")).output().unwrap();
+    assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
+    // The module's text follows the tool's own heading.
+    let text = String::from_utf8_lossy(&listing.stdout);
+    let module = &text[text.find("source_filename").expect("a module in the listing")..];
+    assert!(module.contains("air.set_vertex_data_mesh"), "{module}");
+    std::fs::write(path("mesh.ll"), module).unwrap();
+    let assembled = Command::new(assembler).arg(path("mesh.ll")).arg("-o").arg(path("mesh.air")).output().unwrap();
+    assert!(assembled.status.success(), "{}", String::from_utf8_lossy(&assembled.stderr));
 }

@@ -101,6 +101,8 @@ pub struct Graphics {
     front_ccw: bool,
     bias: (i32, f32, f32),
     depth_clip: bool,
+    /// `D3D12_CONSERVATIVE_RASTERIZATION_MODE`: 1 asks for conservative rasterization.
+    conservative: u32,
     depth_enable: bool,
     depth_write: bool,
     depth_func: u32,
@@ -119,6 +121,9 @@ pub struct Graphics {
     /// A guessed pipeline (`VICTORY_GUESS_GRAPHICS`, [`Graphics::guess_base`]): its vertex layout
     /// and strides come from the draw ([`Graphics::for_draw`]).
     guess: Option<Guess>,
+    /// A described state for a rectangle-list draw ([`Graphics::for_rect`]): each slot's stream
+    /// stride (three vertices: one instance a rectangle).
+    rect: Option<Vec<u32>>,
 }
 
 /// What a draw gives a guessed pipeline that the description does not.
@@ -139,6 +144,7 @@ impl Default for Graphics {
             front_ccw: false,
             bias: (0, 0.0, 0.0),
             depth_clip: true,
+            conservative: 0,
             depth_enable: true,
             depth_write: true,
             depth_func: 2,
@@ -152,7 +158,90 @@ impl Default for Graphics {
             samples: 1,
             bound: None,
             guess: None,
+            rect: None,
         }
+    }
+}
+
+/// [`Graphics::record`] and [`Graphics::from_record`]: one line of words, numbers in decimal
+/// (floats by their bits), names as they are.
+impl Graphics {
+    /// The state as one line of the pipeline list (`super::pipeline_list`); `None` for a state
+    /// made at a draw (a console state with the draw's targets, a guessed or rectangle-list one),
+    /// which the list does not keep, or an input name with a blank in it.
+    pub fn record(&self) -> Option<String> {
+        if self.bound.is_some() || self.guess.is_some() || self.rect.is_some() {
+            return None;
+        }
+        let mut w: Vec<String> = vec![u32::from(self.independent).to_string()];
+        for b in &self.blend {
+            w.extend([u32::from(b.enable), b.src, b.dst, b.op, b.src_alpha, b.dst_alpha, b.op_alpha, u32::from(b.mask)].map(|n| n.to_string()));
+        }
+        w.extend([self.fill, self.cull, u32::from(self.front_ccw)].map(|n| n.to_string()));
+        w.extend([(self.bias.0 as u32).to_string(), self.bias.1.to_bits().to_string(), self.bias.2.to_bits().to_string()]);
+        w.extend([u32::from(self.depth_clip), u32::from(self.depth_enable), u32::from(self.depth_write), self.depth_func, u32::from(self.stencil_enable)].map(|n| n.to_string()));
+        w.extend([u32::from(self.stencil_masks.0), u32::from(self.stencil_masks.1)].map(|n| n.to_string()));
+        w.extend(self.stencil_faces.iter().flatten().map(|n| n.to_string()));
+        w.push(self.inputs.len().to_string());
+        for i in &self.inputs {
+            if i.name.is_empty() || i.name.contains(char::is_whitespace) {
+                return None;
+            }
+            w.push(i.name.clone());
+            w.extend([i.index, i.format, i.slot, i.offset, u32::from(i.per_instance)].map(|n| n.to_string()));
+        }
+        w.extend([self.topology_type.to_string(), self.rt_formats.len().to_string()]);
+        w.extend(self.rt_formats.iter().map(|n| n.to_string()));
+        w.extend([self.depth_format, self.samples].map(|n| n.to_string()));
+        // Written only when asked for, so lists written before the field still read.
+        if self.conservative != 0 {
+            w.push(format!("c{}", self.conservative));
+        }
+        Some(w.join(" "))
+    }
+
+    /// The state [`Self::record`] wrote; `None` for a line it did not write.
+    pub fn from_record(line: &str) -> Option<Graphics> {
+        let mut w = line.split_ascii_whitespace();
+        let mut n = || w.next()?.parse::<u32>().ok();
+        let mut g = Graphics { independent: n()? != 0, ..Graphics::default() };
+        for b in &mut g.blend {
+            *b = TargetBlend {
+                enable: n()? != 0,
+                src: n()?,
+                dst: n()?,
+                op: n()?,
+                src_alpha: n()?,
+                dst_alpha: n()?,
+                op_alpha: n()?,
+                mask: u8::try_from(n()?).ok()?,
+            };
+        }
+        (g.fill, g.cull, g.front_ccw) = (n()?, n()?, n()? != 0);
+        g.bias = (n()? as i32, f32::from_bits(n()?), f32::from_bits(n()?));
+        (g.depth_clip, g.depth_enable, g.depth_write, g.depth_func, g.stencil_enable) = (n()? != 0, n()? != 0, n()? != 0, n()?, n()? != 0);
+        g.stencil_masks = (u8::try_from(n()?).ok()?, u8::try_from(n()?).ok()?);
+        for f in g.stencil_faces.iter_mut().flatten() {
+            *f = n()?;
+        }
+        drop(n);
+        let inputs: usize = w.next()?.parse().ok()?;
+        for _ in 0..inputs.min(64) {
+            let name = w.next()?.to_string();
+            let mut n = || w.next()?.parse::<u32>().ok();
+            g.inputs.push(Input { name, index: n()?, format: n()?, slot: n()?, offset: n()?, per_instance: n()? != 0 });
+        }
+        let mut n = || w.next()?.parse::<u32>().ok();
+        g.topology_type = n()?;
+        let targets = n()? as usize;
+        for _ in 0..targets.min(8) {
+            g.rt_formats.push(n()?);
+        }
+        (g.depth_format, g.samples) = (n()?, n()?);
+        if let Some(c) = w.next() {
+            g.conservative = c.strip_prefix('c')?.parse().ok()?;
+        }
+        w.next().is_none().then_some(g)
     }
 }
 
@@ -201,6 +290,8 @@ impl Graphics {
                         f32::from_bits(word(data, 20)),
                     );
                     self.depth_clip = word(data, 24) != 0;
+                    // After MultisampleEnable, AntialiasedLineEnable and ForcedSampleCount.
+                    self.conservative = word(data, 40);
                 }
                 // D3D12_DEPTH_STENCIL_DESC, and its DESC1 (the same up to the depth bounds).
                 11 | 21 => {
@@ -377,6 +468,53 @@ impl Graphics {
         g
     }
 
+    /// This described (not guessed) state for a rectangle-list draw of its vertex shader's
+    /// `Options::rect_list` translation, whose inputs `reads` (as [`vertex_inputs`] gives them)
+    /// are the title's elements read for each of the rectangle's three corners (index
+    /// `corner << 28 | index`; `victory-shader`'s `lower::RectOut`), and the rectangle's index
+    /// (`victory_shader::emit::RECT_INDEX`, the host's stream at `list::RECT_INDEX_SLOT`): corner
+    /// c's element is the title's `c` vertices on, every stream stepped per instance by three
+    /// vertices (one instance a rectangle). A slot's vertex stride is the one bound (`strides`), or where its elements end
+    /// when none is. shortcut: an element the title steps per instance is read as the others are
+    /// (title instancing is not drawn in a rectangle list).
+    pub fn for_rect(&self, strides: &[u32], reads: &[(String, u32)]) -> Graphics {
+        let mut g = self.clone();
+        let mut stride = [0u32; 32];
+        for e in &self.inputs {
+            let end = e.offset.saturating_add(crate::resource::element(e.format).map_or(0, |(b, _)| b as u32));
+            let s = &mut stride[e.slot.min(31) as usize];
+            *s = (*s).max(end.next_multiple_of(4));
+        }
+        for (slot, s) in stride.iter_mut().enumerate() {
+            if let Some(&bound) = strides.get(slot).filter(|&&b| b != 0) {
+                *s = bound;
+            }
+        }
+        let slot = super::list::RECT_INDEX_SLOT;
+        g.inputs = reads
+            .iter()
+            .filter_map(|(name, index)| {
+                if name == victory_shader::emit::RECT_INDEX {
+                    // R32_UINT, one a rectangle.
+                    return Some(Input { name: name.clone(), index: *index, format: 42, slot: slot as u32, offset: 0, per_instance: true });
+                }
+                let (corner, base) = (index >> 28, index & 0x0fff_ffff);
+                let e = self.inputs.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.index == base)?;
+                Some(Input {
+                    index: *index,
+                    offset: e.offset + corner * stride[e.slot.min(31) as usize],
+                    per_instance: true,
+                    ..e.clone()
+                })
+            })
+            .collect();
+        // Three vertices an instance; the rectangle index one word.
+        let mut streams: Vec<u32> = stride.iter().map(|s| 3 * s).collect();
+        streams[slot] = 4;
+        g.rect = Some(streams);
+        g
+    }
+
     /// Whether this is a guessed state, to be made at the first draw.
     pub fn is_guessed(&self) -> bool {
         self.guess.is_some()
@@ -399,12 +537,17 @@ impl Graphics {
         &self.inputs
     }
 
-    /// The colour target formats the host knows; `None` if one is not (the pipeline is refused).
-    pub fn color_formats(&self) -> Option<Vec<Format>> {
+    /// The colour target formats the host knows; `Err` contains the first unknown DXGI format.
+    pub fn color_formats(&self) -> Result<Vec<Format>, u32> {
+        // If the state has explicit bound formats (used for console draws), they are already known.
         if let Some((color, _)) = &self.bound {
-            return Some(color.clone());
+            return Ok(color.clone());
         }
-        self.rt_formats.iter().map(|&f| format(f)).collect()
+        // Convert each DXGI format number to a host `Format`. If any conversion fails we return the offending DXGI value.
+        self.rt_formats
+            .iter()
+            .map(|&f| format(f).ok_or(f))
+            .collect()
     }
 
     /// The depth format; `Ok(None)` for no depth target, `Err` if the host does not know it.
@@ -461,6 +604,9 @@ impl Graphics {
         }
         for s in &mut streams {
             s.stride = s.stride.next_multiple_of(4);
+            if let Some(&stride) = self.rect.as_ref().and_then(|r| r.get(s.slot)) {
+                s.stride = stride as usize;
+            }
             // A guessed pipeline's streams have the strides of the buffers bound.
             if let Some(&bound) = self.guess.as_ref().and_then(|g| g.strides.get(s.slot)) {
                 s.stride = if self.guess.as_ref().is_some_and(|g| g.rect) {
@@ -533,6 +679,7 @@ impl Graphics {
             wireframe: self.fill == 2,
             depth_clip: self.depth_clip,
             depth_bias: (self.bias.0 as f32, self.bias.2, self.bias.1),
+            conservative: self.conservative != 0,
         }
     }
 }
@@ -803,9 +950,30 @@ pub fn system_gaps(dxil: &[u8]) -> Vec<usize> {
     (0..last).filter(|&i| system[i]).collect()
 }
 
+/// Its encoding in a frame capture (`native::capture`), which needs the private fields.
+#[path = "capture/graphics.rs"]
+mod capture_wire;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pipeline list keeps a stream's state as one line and reads back the same state; a state
+    /// made at a draw (with the draw's targets) is not kept, nor a line with a word missing.
+    #[test]
+    fn a_state_round_trips_through_its_record() {
+        let mut g = Graphics { independent: true, cull: 2, bias: (-3, 0.5, -1.25), depth_func: 4, stencil_enable: true, stencil_masks: (0x0f, 0xf0), topology_type: 3, rt_formats: vec![10, 28], depth_format: 40, ..Graphics::default() };
+        g.blend[1] = TargetBlend { enable: true, src: 5, dst: 6, op: 1, src_alpha: 2, dst_alpha: 1, op_alpha: 4, mask: 7 };
+        g.stencil_faces[1] = [3, 4, 5, 6];
+        g.inputs.push(Input { name: "TEXCOORD".into(), index: 2, format: 16, slot: 1, offset: 12, per_instance: true });
+        let line = g.record().unwrap();
+        assert_eq!(Graphics::from_record(&line), Some(g.clone()));
+        assert_eq!(Graphics::from_record(line.rsplit_once(' ').unwrap().0), None);
+        assert_eq!(Graphics::from_record(&format!("{line} 1")), None);
+        let c = Graphics { conservative: 1, ..g.clone() };
+        assert_eq!(g.with_targets(vec![Format::Rgba8Unorm], None).record(), None);
+        assert_eq!(Graphics::from_record(&c.record().unwrap()), Some(c));
+    }
 
     /// Dual-source blending: the shader gives target 0 one more output than there are targets, and
     /// target 0's blend reads it as its second source. Metal refuses the pipeline otherwise.
@@ -920,6 +1088,15 @@ mod tests {
     }
 
     #[test]
+    fn unknown_color_format_is_propagated() {
+        // This value is not a known DXGI format.
+        let unknown_dxgi = 0xFFFF_FFFFu32;
+        let mut g = Graphics::default();
+        g.rt_formats = vec![unknown_dxgi];
+        assert_eq!(g.color_formats(), Err(unknown_dxgi));
+    }
+
+    #[test]
     fn blend_depth_stencil_and_raster_subobjects_are_read() {
         let mut g = Graphics::default();
         // Blend: target 0 on, (SRC_ALPHA, INV_SRC_ALPHA, ADD / ONE, ZERO, ADD), write mask 0b0111;
@@ -961,7 +1138,7 @@ mod tests {
             })
         );
         assert_eq!((state[0].write_mask, state[1].blend, state[1].write_mask), (0b0111, None, 0b1000));
-        assert_eq!(g.color_formats(), Some(vec![Format::Rgba8Unorm, Format::Rgba16Float]));
+        assert_eq!(g.color_formats(), Ok(vec![Format::Rgba8Unorm, Format::Rgba16Float]));
         assert_eq!(g.depth_format(), Ok(Some(Format::D32Float)));
         assert_eq!(g.depth_test(), Some((false, Compare::LessEqual)));
         let st = g.stencil().unwrap();

@@ -2,17 +2,17 @@
 //! `descriptor.rs` and `resource.rs` forward to the functions here (the same call sites that go to
 //! `crate::host` on Windows).
 //!
-//! Threads. The title calls from many threads; the backend's objects and the `Rc`s inside
+//! Threads. The title calls from many threads; the backend's objects and the `Arc`s inside
 //! [`Title`] are not thread safe, so everything that touches them runs under one lock (`TITLE`),
-//! always taken before a list's own lock, and objects holding such `Rc`s (lists) are dropped under
+//! always taken before a list's own lock, and objects holding such `Arc`s (lists) are dropped under
 //! it. The GPU never waits on the lock: submissions are asynchronous, and a timer thread moves held
 //! work and fence values along.
 
+use super::host::NativeHost;
 use super::memory::{PoolObserver, PoolTable};
 use super::state::Graphics;
 use super::title::{Guessed, Pipe, TargetFormats, Title, TitleList, Wait};
 use crate::object::This;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use victory_backend::resources::HeapKind;
@@ -22,7 +22,7 @@ pub type MetalTitle = Title<Metal>;
 pub type MetalList = TitleList<Metal>;
 
 struct Shared(MetalTitle);
-// SAFETY: every access to the title's `Rc`s and Objective-C objects is under `TITLE`.
+// SAFETY: every access to the title's `Arc`s and Objective-C objects is under `TITLE`.
 unsafe impl Send for Shared {}
 
 static TITLE: Mutex<Option<Shared>> = Mutex::new(None);
@@ -32,6 +32,20 @@ static POOLS: OnceLock<Arc<PoolTable>> = OnceLock::new();
 /// The table of the title's memory pools. Feed it through [`pool_observer`].
 pub fn pools() -> &'static Arc<PoolTable> {
     POOLS.get_or_init(Default::default)
+}
+
+/// Crash reports (`victory_core::crash::DESCRIBE_ADDRESS`): whether the title maps `at` from a
+/// GPU memory pool, so the GPU could have written it (every pool is one Metal buffer over the
+/// whole pool), and where in the pool. `None` for memory that is in no pool.
+pub fn describe(at: u64) -> Option<String> {
+    let (pool, ptr) = POOLS.get()?.resolve(at, 1)?;
+    Some(format!("pool {} +{:#x} (pool {:#x} bytes)", pool.id, ptr as usize - pool.base, pool.len))
+}
+
+/// Crash reports (`victory_core::crash::DESCRIBE_WRITERS`): the GPU writes the ledger
+/// (`VICTORY_WRITE_LEDGER=1`) holds that cover `at` or the 64 bytes around it.
+pub fn describe_writers(at: u64) -> Vec<String> {
+    super::write_ledger::report(at, 6)
 }
 
 /// What `victory_hle`'s physical-memory observer forwards its four calls to
@@ -55,12 +69,15 @@ pub(crate) fn signal_event(event: usize) {
     }
 }
 
-fn lock() -> std::sync::MutexGuard<'static, Option<Shared>> {
-    TITLE.lock().unwrap_or_else(|e| e.into_inner())
+/// `TITLE`, timed per caller under `VICTORY_PROFILE_CALLS` (the caller of `with_title`).
+#[track_caller]
+fn lock() -> victory_platform::profile::TimedGuard<'static, Option<Shared>> {
+    victory_platform::profile::lock_timed(&TITLE, "TITLE")
 }
 
 /// Runs `f` on the native host, made on first use; `None` if there is no Metal device (the call
 /// is then ignored, as when there is no host GPU on Windows).
+#[track_caller]
 pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
     let mut guard = lock();
     if guard.is_none() {
@@ -77,8 +94,16 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
                     recommended_working_set_mib = metal.recommended_working_set() / (1 << 20),
                     "native host: Metal"
                 );
-                *guard = Some(Shared(Title::new(metal, pools().clone())));
+                MAX_BUFFER.store(metal.max_buffer_length(), Ordering::Relaxed);
+                victory_platform::frame::set_report(address_space);
+                let mut title = Title::new(metal, pools().clone());
+                let _ = HOST.set(title.host.clone());
+                if hold_put_off() {
+                    title.settle_later = Some(settle_later);
+                }
+                *guard = Some(Shared(title));
                 start_timer();
+                start_pipeline_list();
             }
             Err(e) => {
                 FAILED.store(true, Ordering::Relaxed);
@@ -87,7 +112,66 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
             }
         }
     }
-    guard.as_mut().map(|t| f(&mut t.0))
+    let result = guard.as_mut().map(|t| {
+        mirror_queued(&mut t.0);
+        drop_queued();
+        f(&mut t.0)
+    });
+    // `VICTORY_ENCODE_OFF_TITLE`: what the call ticketed is prepared, encoded and committed
+    // without `TITLE`.
+    let outbox = (*guard).as_ref().filter(|t| !t.0.outbox.is_empty()).map(|t| t.0.outbox.clone());
+    drop(guard);
+    if let Some(outbox) = outbox {
+        outbox.help();
+    }
+    result
+}
+
+static MAX_BUFFER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_PROFILE=1`'s summary: the title's GPU-visible address space as the pool table maps
+/// it, and whether one Metal buffer at a fixed offset could cover it.
+fn address_space() -> String {
+    let (_, maps) = pools().mappings();
+    let (Some(first), Some(last)) = (maps.first(), maps.iter().max_by_key(|m| m.0 + m.1)) else {
+        return "address space: no mappings\n".into();
+    };
+    let (lo, hi) = (first.0, last.0 + last.1);
+    let mapped: usize = maps.iter().map(|m| m.1).sum();
+    let (mut gap, mut reach) = (0usize, lo);
+    for m in &maps {
+        gap = gap.max(m.0.saturating_sub(reach));
+        reach = reach.max(m.0 + m.1);
+    }
+    // Title pages that show the same pool bytes as other title pages (aliases).
+    let mut by_pool: std::collections::BTreeMap<(usize, usize), usize> = Default::default();
+    for m in &maps {
+        *by_pool.entry((m.2.id, m.3)).or_default() += 1;
+    }
+    let aliased = by_pool.values().filter(|&&n| n > 1).count();
+    let pools = pools().pool_list();
+    let pool_bytes: usize = pools.iter().map(|p| p.len).sum();
+    // One buffer at a fixed offset needs title address - pool address to be one constant.
+    let mut deltas: std::collections::BTreeSet<isize> = Default::default();
+    for m in &maps {
+        deltas.insert(m.0 as isize - (m.2.base + m.3) as isize);
+    }
+    let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+    let max = MAX_BUFFER.load(Ordering::Relaxed);
+    format!(
+        "address space: title mappings {} from {lo:#x} to {hi:#x} (span {:.2} GiB, mapped {:.2} GiB, largest gap {:.2} GiB); \
+         pools {} ({:.2} GiB); pool pieces shown at more than one title address {aliased}; \
+         title-to-pool offsets {} (one buffer at a fixed offset needs 1); maxBufferLength {:.2} GiB, span fits: {}\n",
+        maps.len(),
+        gib(hi - lo),
+        gib(mapped),
+        gib(gap),
+        pools.len(),
+        gib(pool_bytes),
+        deltas.len(),
+        gib(max as usize),
+        (hi - lo) as u64 <= max
+    )
 }
 
 /// Moves held work along and raises the title's copies of fence values as the GPU signals them
@@ -96,17 +180,95 @@ fn start_timer() {
     let _ = std::thread::Builder::new()
         .name("victory native host".into())
         .spawn(|| {
+            let mut last = victory_platform::profile::ticks();
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                if let Some(t) = lock().as_mut() {
+                if timer_wakes() {
+                    // Woken by a command buffer's completion, at most a millisecond after the last
+                    // tick otherwise; never sooner than 0.5 ms after the last (a burst of
+                    // completions would have it take the lock back to back).
+                    let seen = victory_metal::stats::completions();
+                    std::thread::sleep(std::time::Duration::from_micros(500));
+                    victory_metal::stats::wait_completion(seen, std::time::Duration::from_micros(500));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if victory_platform::profile::enabled() {
+                    let now = victory_platform::profile::ticks();
+                    victory_platform::section_span!("timer.interval", now.saturating_sub(last));
+                    last = now;
+                }
+                let mut guard = lock();
+                let outbox = if let Some(t) = guard.as_mut() {
+                    // Its pump may run held work, which reads the heaps.
+                    mirror_queued(&mut t.0);
+                    drop_queued();
                     refresh(&mut t.0);
+                    Some(t.0.outbox.clone()).filter(|o| !o.is_empty())
+                } else {
+                    None
+                };
+                drop(guard);
+                if let Some(outbox) = outbox {
+                    outbox.help();
                 }
             }
         });
 }
 
+/// `VICTORY_TIMER_WAKES` (default on; `0`: a plain 1 ms sleep between ticks): the timer thread
+/// also wakes when a command buffer completes, so held work and fence values move on at once
+/// rather than up to a millisecond later.
+fn timer_wakes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMER_WAKES").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_RAISE_BEFORE_PUMP` (default on; `0`: only after): the timer raises the fence values
+/// the GPU reached before it runs held work, as well as after. Running held work prepares and
+/// encodes whole submissions (milliseconds each in the world), and the title's threads that wait
+/// for a fence event waited that long more.
+fn raise_before_pump() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAISE_BEFORE_PUMP").is_none_or(|v| v != "0"))
+}
+
+/// Raises the title's copies of the fence values the GPU reached; under `VICTORY_PROFILE_CALLS`
+/// the time from the last command buffer's completion to a value raised is
+/// `gpu.completed_to_signal`.
+fn raise_completed(t: &mut MetalTitle) {
+    let _s = victory_platform::section!("timer.completed");
+    let mut rose = false;
+    for (fence, value) in t.completed() {
+        rose |= crate::fence::raise(fence as This, value);
+    }
+    if rose && victory_platform::profile::enabled() {
+        let done = victory_metal::stats::last_completion_ticks();
+        if done != 0 {
+            victory_platform::section_span!(
+                "gpu.completed_to_signal",
+                victory_platform::profile::ticks().saturating_sub(done)
+            );
+        }
+    }
+}
+
 fn refresh(t: &mut MetalTitle) {
-    t.pump();
+    if raise_before_pump() {
+        raise_completed(t);
+    }
+    // `VICTORY_PROFILE_CALLS=1`: what the timer thread's hold (`TITLE` at the `lock()` above) is
+    // made of.
+    {
+        let _s = victory_platform::section!("timer.pump");
+        t.pump();
+    }
+    {
+        let _s = victory_platform::section!("timer.retired");
+        t.drop_retired();
+    }
+    if crate::stats::wants_title() {
+        crate::stats::publish_title(t);
+    }
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -115,6 +277,7 @@ fn refresh(t: &mut MetalTitle) {
             if !stuck.is_empty() {
                 *last = Some(std::time::Instant::now());
                 tracing::warn!("work held for a wait that does not hold: {stuck:?}");
+                crate::stats::held_warning();
                 // What a held queue or a fence waits for may be owed by a command buffer the GPU
                 // lost (out of memory): those are paid from the CPU so the title goes on.
                 let lost = victory_metal::gfx::recover_lost();
@@ -139,12 +302,11 @@ fn refresh(t: &mut MetalTitle) {
             }
         }
     }
-    for (fence, value) in t.completed() {
-        crate::fence::raise(fence as This, value);
-    }
+    raise_completed(t);
 }
 
 /// Runs `f` on the native host and a title list's recording.
+#[track_caller]
 pub(crate) fn with_list<R>(
     this: This,
     f: impl FnOnce(&mut MetalTitle, &mut MetalList) -> R,
@@ -159,38 +321,123 @@ pub(crate) fn with_list<R>(
     })
 }
 
+/// `VICTORY_RECORD_NO_TITLE=1` (default off): the title's command-list recording calls do not take
+/// `TITLE`. A call that touches only its list takes the list's own lock; draws, dispatches and root
+/// tables read the host pipelines and heaps from snapshots (`PIPES`, `HOST`) and fall back to
+/// `TITLE` for what is not in them yet (a pipeline to make, a rectangle list, a trace). Views the
+/// title writes are queued ([`defer_mirrors`]) and mirrored by the next holder of `TITLE`. Not taken
+/// out of `TITLE`: queue signal/wait, present, `ExecuteCommandLists`, fences, resource lifecycle.
+pub(crate) fn record_no_title() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_set!("VICTORY_RECORD_NO_TITLE"))
+}
+
+/// The host, once the title is made: what the recording calls read without `TITLE` (its heaps are
+/// behind their own lock).
+static HOST: OnceLock<Arc<NativeHost<Metal>>> = OnceLock::new();
+
+/// Host pipelines by title pipeline object (the cached ones of `Title::pipelines`, and the console
+/// ones by target formats), for a recording call without `TITLE`. Filled by [`pipe`], emptied of a
+/// pipeline when the title releases it.
+#[derive(Default)]
+struct PipeSnapshot {
+    plain: std::collections::HashMap<usize, Fast>,
+    console: std::collections::HashMap<(usize, TargetFormats), Fast>,
+}
+
+/// The two kinds of host pipeline a recording call without `TITLE` uses.
+#[derive(Clone)]
+enum Fast {
+    Compute(Arc<super::list::ComputePso<Metal>>),
+    Render(Arc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>, Option<Arc<super::list::Binding>>),
+}
+static PIPES: std::sync::RwLock<Option<PipeSnapshot>> = std::sync::RwLock::new(None);
+
+fn snapshot_pipe(key: usize, targets: &TargetFormats) -> Option<Fast> {
+    let g = PIPES.read().unwrap_or_else(|e| e.into_inner());
+    let s = g.as_ref()?;
+    s.plain.get(&key).or_else(|| s.console.get(&(key, targets.clone()))).cloned()
+}
+
+/// Runs `f` on a title list's recording: under its own lock alone with `VICTORY_RECORD_NO_TITLE`
+/// (and a host made), else as [`with_list`]. For calls that touch nothing but the list.
+#[track_caller]
+fn with_list_nt<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
+    if record_no_title() && HOST.get().is_some() {
+        return with_list_alone(this, f);
+    }
+    with_list(this, |_, l| f(l))
+}
+
 // --- queues and fences ---
+
+/// `VICTORY_PROFILE_STUB_SUBMIT=1` (measurement only): `ExecuteCommandLists` takes the lists'
+/// recordings and drops them: nothing is prepared, encoded or committed, so a profiled run shows
+/// the title's own CPU time a frame. Fence signals still go through the queues (they come out
+/// at once), the picture does not.
+fn stub_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_set!("VICTORY_PROFILE_STUB_SUBMIT"))
+}
 
 /// `ExecuteCommandLists`.
 pub(crate) fn submit(queue: This, lists: &[This]) {
+    victory_platform::frame::submitter();
+    let _call = victory_platform::frame::Span::new(victory_platform::frame::Col::SubmitCall);
+    if stub_submit() {
+        snapshot(lists);
+        return;
+    }
+    if victory_metal::stats::timeline() {
+        tracing::info!("timeline submit q={queue:p} lists={} t={:.6}", lists.len(), victory_metal::stats::media_now());
+    }
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("submit to queue {queue:p}: lists {lists:?}");
     }
+    if submit_thread() {
+        // The lists as they are now (the title may reset and record them again at once), then
+        // the rest on the submit thread.
+        let segments = with_title(|t| {
+            let _ = t.ensure_queue(queue as usize);
+            let _s = victory_platform::section!("submit.segments");
+            snapshot(lists)
+        });
+        if let Some(segments) = segments {
+            send(Job::Submit(queue as usize, segments));
+        }
+        return;
+    }
     // One submission at a time, in the order they came: the lock below is let go while the
     // textures are read, and the next submission must not overtake this one meanwhile.
+    // `VICTORY_PROFILE_CALLS=1`: what no section below takes is `submit.other`.
+    let _other = victory_platform::section!("submit.other");
     static ORDER: Mutex<()> = Mutex::new(());
-    let _order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let _order = victory_platform::profile::lock_timed(&ORDER, "submit order");
     // Tests share one title and count the uploads of their own `sync_dirty` calls, which another
     // test's submission with textures read but not yet uploaded would upset: there the lock is
     // kept from the probes to the uploads (`Title::submit`).
     let unlocked = !cfg!(test);
     if unlocked {
-        let jobs = with_title(|t| t.sync_jobs()).unwrap_or_default();
+        let jobs = texture_jobs();
         for batch in super::textures::batches(jobs) {
             // Without the lock: the title's other threads go on recording.
-            let prepared = super::textures::prepare(&batch);
-            with_title(|t| t.sync_apply(prepared));
+            let prepared = {
+                let _s = victory_platform::section!("submit.texture.prepare");
+                super::textures::prepare(&batch)
+            };
+            with_title(|t| {
+                let _s = victory_platform::section!("submit.texture.upload");
+                t.sync_apply(prepared)
+            });
         }
     }
     with_title(|t| {
         if t.ensure_queue(queue as usize).is_err() {
             return;
         }
-        let mut segments = Vec::new();
-        for &l in lists.iter().filter(|l| !l.is_null()) {
-            let list = crate::list::native(l);
-            segments.extend(list.lock().unwrap_or_else(|e| e.into_inner()).segments());
-        }
+        let gather = victory_platform::section!("submit.segments");
+        let segments = snapshot(lists);
+        drop(gather);
         if unlocked {
             t.submit_synced(queue as usize, segments);
         } else {
@@ -205,7 +452,14 @@ pub(crate) fn submit(queue: This, lists: &[This]) {
 }
 
 pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
+    if victory_metal::stats::timeline() {
+        tracing::info!("timeline signal q={queue:p} fence={fence:p} value={value} t={:.6}", victory_metal::stats::media_now());
+    }
     let initial = crate::fence::initial(fence);
+    if submit_thread() {
+        send(Job::Signal(queue as usize, fence as usize, initial, value));
+        return;
+    }
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
         t.signal_queue(queue as usize, fence as usize, initial, value);
@@ -213,7 +467,14 @@ pub(crate) fn queue_signal(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
+    if victory_metal::stats::timeline() {
+        tracing::info!("timeline wait q={queue:p} fence={fence:p} value={value} t={:.6}", victory_metal::stats::media_now());
+    }
     let initial = crate::fence::initial(fence);
+    if submit_thread() {
+        send(Job::Wait(queue as usize, fence as usize, initial, value));
+        return;
+    }
     with_title(|t| {
         let _ = t.ensure_queue(queue as usize);
         t.wait_queue(queue as usize, fence as usize, initial, value);
@@ -221,6 +482,8 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
 }
 
 pub(crate) fn queue_released(queue: This) {
+    // What is queued for it goes first (`VICTORY_SUBMIT_THREAD`).
+    drain();
     with_title(|t| t.forget_queue(queue as usize));
 }
 
@@ -242,6 +505,7 @@ pub(crate) fn fence_poll(fence: This) -> u64 {
 
 /// `GetCompletedValue` of a fence that has no GPU behind it yet: nothing to ask.
 pub(crate) fn fence_released(fence: This) {
+    drain();
     with_title(|t| t.forget_fence(fence as usize));
 }
 
@@ -250,6 +514,7 @@ pub(crate) fn fence_released(fence: This) {
 pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) -> bool {
     let initial = crate::fence::initial(fence);
     let start = std::time::Instant::now();
+    let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::GpuWait, value);
     loop {
         match with_title(|t| t.try_wait(fence as usize, initial, value)) {
             Some(true) => return true,
@@ -259,6 +524,9 @@ pub(crate) fn fence_wait(fence: This, value: u64, timeout: std::time::Duration) 
         if start.elapsed() >= timeout {
             return false;
         }
+        static SLEEP: victory_platform::profile::Site = victory_platform::profile::Site::new("fence wait (sleep)", victory_platform::profile::Kind::Wait);
+        let _waiting = victory_platform::profile::Scope::new(&SLEEP);
+        let _section = victory_platform::section!("fence.wait", Wait);
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
 }
@@ -339,12 +607,14 @@ fn dump_title_memory(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             let bgra = matches!(info.format, 87 | 91);
             let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
             out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("m{time}_{n}.ppm")), out);
+            super::dump::write_image(&std::path::Path::new(&dir).join(format!("m{time}_{n}.ppm")), out);
         }
     });
 }
 
-/// `VICTORY_DUMP_TARGETS=<dir>,<seconds>`: once, at the first present after that many seconds,
+/// `VICTORY_DUMP_TARGETS=<dir>,<seconds>[,<every>]`, `<dir>,f<frame>:<frame>:...` (title
+/// frames; files named by the frame reached) or `<dir>,w<frame>:...` (frames since the world's
+/// first, `crate::queue::world_frames`): once, at the first present after that many seconds,
 /// every 8-bit colour target drawn to since the last present is written as `<dir>/t<n>.ppm`; HDR
 /// and 10-bit targets (DXGI 2, 10, 24, 26) are tone-mapped into `..._f<format>.ppm`, their range logged.
 fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
@@ -355,19 +625,43 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
     let start = START.get_or_init(std::time::Instant::now);
     let Ok(v) = std::env::var("VICTORY_DUMP_TARGETS") else { return };
     // `<dir>,<seconds>[,<every>]`: from that second on, once or every that many seconds.
+    // Or `<dir>,f<frame>:<frame>:...`: at the first present at or after each title frame
+    // (presents counted, `crate::queue::presented`), the files named by that frame: the same
+    // place in the game in runs of different speeds.
     let mut parts = v.split(',');
     let dir = parts.next().unwrap_or(".").to_owned();
-    let secs = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(25);
-    let every = parts.next().and_then(|s| s.parse::<u64>().ok());
-    let now = start.elapsed().as_secs();
-    let due = match (every, *LAST.lock().unwrap_or_else(|e| e.into_inner())) {
-        (Some(e), Some(last)) => now >= last + e,
-        _ => true,
+    let when = parts.next().unwrap_or("25");
+    let world = when.starts_with('w');
+    let now = if let Some(frames) = when.strip_prefix('f').or_else(|| when.strip_prefix('w')) {
+        let frame = if world {
+            let Some(w) = crate::queue::world_frames() else { return };
+            w
+        } else {
+            crate::queue::presented()
+        };
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let next = frames.split(':').filter_map(|f| f.trim().trim_start_matches(['f', 'w']).parse::<u64>().ok()).filter(|&f| last.is_none_or(|l| f > l)).min();
+        match next {
+            Some(f) if frame >= f => {
+                *last = Some(f);
+                frame
+            }
+            _ => return,
+        }
+    } else {
+        let secs = when.parse::<u64>().unwrap_or(25);
+        let every = parts.next().and_then(|s| s.parse::<u64>().ok());
+        let now = start.elapsed().as_secs();
+        let due = match (every, *LAST.lock().unwrap_or_else(|e| e.into_inner())) {
+            (Some(e), Some(last)) => now >= last + e,
+            _ => true,
+        };
+        if now < secs || !due || (every.is_none() && DONE.swap(true, Ordering::Relaxed)) {
+            return;
+        }
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        now
     };
-    if now < secs || !due || (every.is_none() && DONE.swap(true, Ordering::Relaxed)) {
-        return;
-    }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     with_title(|t| {
         for (n, key) in stats.keys().enumerate() {
             let Some(info) = crate::resource::texture_info(*key as This) else { continue };
@@ -389,8 +683,22 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
                 }
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(rgb.iter().flat_map(|c| c.map(|v| if v.is_finite() && v > 0.0 { ((v / (1.0 + v)).sqrt() * 255.0) as u8 } else { 0 })));
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format)), out);
+                super::dump::write_image(&std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_f{}.ppm", info.memory as usize, info.format)), out);
                 tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean = sum / count.max(1) as f64, lit = lit as f64 / (rgb.len() * 3).max(1) as f64, "target dumped");
+                continue;
+            }
+            if let Some(bpp) = grey_bytes(info.format) {
+                // Masks and single values (AO, shadows, depth-like): grey, from the first channel.
+                let Some(tex) = t.texture_of(*key) else { continue };
+                let mut raw = vec![0u8; w * h * bpp];
+                victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+                let vals: Vec<f32> = raw.chunks_exact(bpp).map(|p| decode_grey(info.format, p)).collect();
+                let finite = || vals.iter().copied().filter(|v| v.is_finite());
+                let (max, mean) = (finite().fold(0f32, f32::max), finite().map(f64::from).sum::<f64>() / vals.len().max(1) as f64);
+                let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+                out.extend(vals.iter().flat_map(|&v| [grey_byte(info.format, v); 3]));
+                super::dump::write_image(&std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_g{}.ppm", info.memory as usize, info.format)), out);
+                tracing::info!(n, key = format!("{key:#x}"), w, h, format = info.format, max, mean, "target dumped (grey)");
                 continue;
             }
             if !matches!(info.format, 28 | 87 | 91 | 29) {
@@ -402,14 +710,134 @@ fn dump_targets(stats: &std::collections::HashMap<usize, [u32; 3]>) {
             let bgra = matches!(info.format, 87 | 91);
             let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
             out.extend(px.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}.ppm", info.memory as usize)), out);
+            super::dump::write_image(&std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}.ppm", info.memory as usize)), out);
             // The alpha channel as grey.
             let mut alpha = format!("P6\n{w} {h}\n255\n").into_bytes();
             alpha.extend(px.as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[3], p[3]]));
-            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize)), alpha);
+            super::dump::write_image(&std::path::Path::new(&dir).join(format!("t{n}_{now}_{:x}_alpha.ppm", info.memory as usize)), alpha);
             tracing::info!(n, key = format!("{key:#x}"), w, h, "target dumped");
         }
+        if dump_unordered() {
+            dump_written(t, &dir, now);
+        }
     });
+}
+
+/// `VICTORY_DUMP_UAVS=1` (with `VICTORY_DUMP_TARGETS`): the float textures compute wrote through
+/// unordered-access views since the last dump are dumped too, tone-mapped like HDR targets, as
+/// `u<n>_<when>_<memory>_f<format>[_<w>x<h>x<d>].ppm`; a 3D texture as its depth slices side by
+/// side (at most 16, evenly spaced). For the volumes the title marches through (its fog) and the
+/// other images no render pass draws.
+pub(crate) fn dumping_unordered() -> bool {
+    dump_unordered()
+}
+
+fn dump_unordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUMP_UAVS").is_some_and(|v| v == "1"))
+}
+
+/// Textures compute wrote through unordered-access views since the last dump
+/// ([`dump_unordered`]), each with the programs whose dispatches named it.
+static WRITTEN: Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> = Mutex::new(None);
+
+/// A dispatch of program `name` has an unordered-access view of `key` in its tables.
+pub(crate) fn note_unordered(key: usize, name: Option<&str>) {
+    if dump_unordered() {
+        let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let names = w.get_or_insert_with(Default::default).entry(key).or_default();
+        if let Some(n) = name
+            && names.len() < 8
+            && !names.iter().any(|x| x == n)
+        {
+            names.push(n.to_owned());
+        }
+    }
+}
+
+fn dump_written(t: &mut MetalTitle, dir: &str, now: u64) {
+    let keys: Vec<(usize, Vec<String>)> = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    for (n, (key, writers)) in keys.into_iter().enumerate() {
+        let Some(info) = crate::resource::texture_info(key as This) else { continue };
+        let grey = grey_bytes(info.format);
+        if !matches!(info.format, 2 | 10 | 24 | 26) && grey.is_none() {
+            continue;
+        }
+        let Some(tex) = t.texture_of(key) else { continue };
+        let (w, h) = (info.width as usize, info.height as usize);
+        let d = if info.dimension == victory_formats::texture::Dimension::Tex3d { info.depth_or_layers.max(1) as usize } else { 1 };
+        let bpp = grey.unwrap_or(match info.format { 2 => 16, 10 => 8, _ => 4 });
+        let mut raw = vec![0u8; w * h * d * bpp];
+        victory_backend::resources::ResourceBackend::read_texture(&t.host.backend, &tex, 0, 0, &mut raw, w * bpp, w * h * bpp);
+        let shown: Vec<usize> = if d <= 16 { (0..d).collect() } else { (0..16).map(|i| i * (d - 1) / 15).collect() };
+        let (mut max, mut sum, mut count) = (0f32, 0f64, 0usize);
+        let mut out = format!("P6\n{} {h}\n255\n", w * shown.len()).into_bytes();
+        for y in 0..h {
+            for &z in &shown {
+                for x in 0..w {
+                    let at = ((z * h + y) * w + x) * bpp;
+                    let c = match grey {
+                        Some(_) => [decode_grey(info.format, &raw[at..at + bpp]); 3],
+                        None => decode_hdr(info.format, &raw[at..at + bpp]),
+                    };
+                    for v in c {
+                        if v.is_finite() {
+                            max = max.max(v);
+                            sum += f64::from(v);
+                            count += 1;
+                        }
+                    }
+                    out.extend(c.map(|v| match grey {
+                        Some(_) => grey_byte(info.format, v),
+                        None if v.is_finite() && v > 0.0 => ((v / (1.0 + v)).sqrt() * 255.0) as u8,
+                        None => 0,
+                    }));
+                }
+            }
+        }
+        super::dump::write_image(&std::path::Path::new(dir).join(format!("u{n}_{now}_{:x}_f{}_{w}x{h}x{d}.ppm", info.memory as usize, info.format)), out);
+        // R32_UINT holds bit masks and counts that a grey picture saturates: its words as well.
+        if info.format == 42 {
+            let _ = std::fs::write(std::path::Path::new(dir).join(format!("u{n}_{now}_{:x}_f{}_{w}x{h}x{d}.bin", info.memory as usize, info.format)), &raw);
+        }
+        tracing::info!(n, key = format!("{key:#x}"), w, h, d, format = info.format, max, mean = sum / count.max(1) as f64, ?writers, "unordered-access texture dumped");
+    }
+}
+
+/// Bytes a texel of a one- or two-channel format dumped as grey: R32_FLOAT, R16_FLOAT, R16_UNORM,
+/// R8_UNORM, R8G8_UNORM, R16G16_FLOAT (the first channel).
+fn grey_bytes(format: u32) -> Option<usize> {
+    match format {
+        41 | 34 | 42 => Some(4),
+        54 | 56 | 49 => Some(2),
+        61 => Some(1),
+        _ => None,
+    }
+}
+
+fn decode_grey(format: u32, p: &[u8]) -> f32 {
+    match format {
+        41 => f32::from_le_bytes([p[0], p[1], p[2], p[3]]),
+        // R32_UINT (bit masks, counts): its value, so any bit set is lit.
+        42 => u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as f32,
+        54 | 34 => half_to_f32(u16::from_le_bytes([p[0], p[1]])),
+        56 => f32::from(u16::from_le_bytes([p[0], p[1]])) / 65535.0,
+        _ => f32::from(p[0]) / 255.0,
+    }
+}
+
+/// A grey value as a byte: unorm formats as they are, floats tone-mapped as HDR targets.
+fn grey_byte(format: u32, v: f32) -> u8 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    if matches!(format, 56 | 61 | 49) { (v.min(1.0) * 255.0) as u8 } else { ((v / (1.0 + v)).sqrt() * 255.0) as u8 }
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, f32::from(h & 0x3ff));
+    let v = if e == 0 { m * 2f32.powi(-24) } else if e == 31 { f32::INFINITY } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+    if s == 1 { -v } else { v }
 }
 
 /// One texel of an HDR or 10-bit colour target (DXGI 2, 10, 24, 26) as linear RGB.
@@ -622,6 +1050,9 @@ fn trace_present_draw(t: &MetalTitle, l: &MetalList) {
 
 /// `PresentX` on title queue `queue`: title texture `resource` over the layer.
 pub(crate) fn present(queue: This, resource: This) {
+    if victory_metal::stats::timeline() {
+        tracing::info!("timeline present q={queue:p} t={:.6}", victory_metal::stats::media_now());
+    }
     if present_every().is_some() {
         let mut shown = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
         if !shown.contains(&(resource as usize)) {
@@ -643,9 +1074,18 @@ pub(crate) fn present(queue: This, resource: This) {
     if tracing_targets() {
         trace_present(resource);
     }
+    crate::loading::title_frame(ENCODED.load(Ordering::Relaxed));
+    if submit_thread() {
+        send(Job::Present(queue as usize, resource as usize));
+        return;
+    }
+    present_now(queue as usize, resource as usize);
+}
+
+fn present_now(queue: usize, resource: usize) {
     let shown = with_title(|t| {
-        let _ = t.ensure_queue(queue as usize);
-        t.present(queue as usize, resource as usize)
+        let _ = t.ensure_queue(queue);
+        t.present(queue, resource)
     });
     match shown {
         Some(Err(e)) => tracing::warn!(error = %e, "a frame was not presented"),
@@ -679,6 +1119,10 @@ pub(crate) fn buffer_created(res: This, addr: u64, len: u64) {
 pub(crate) fn pipeline_released(pipeline: This) {
     let key = pipeline as usize;
     with_title(|t| {
+        if let Some(s) = PIPES.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.plain.remove(&key);
+            s.console.retain(|(k, _), _| *k != key);
+        }
         t.pipelines.remove(&key);
         t.console_pipes.retain(|(k, _), _| *k != key);
         t.thread_pipes.remove(&key);
@@ -718,6 +1162,7 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             l.targets = TargetFormats::default();
             l.target_keys.clear();
             l.list.set_render_targets(&[], None);
+            l.list.targets_unmade();
             warn_once("a render target the host cannot make; the passes that use it are refused");
             return;
         };
@@ -733,6 +1178,10 @@ pub(crate) fn targets(this: This, color: &[u64], depth: u64) {
             l.targets.depth = None;
         }
         l.list.set_render_targets(&color, depth.as_ref().filter(|_| !drop_depth));
+        // A depth view whose texture the host has not made, or a debugging drop, is not "none".
+        if depth_key.is_some() && (depth.is_none() || drop_depth) {
+            l.list.targets_unmade();
+        }
     });
 }
 
@@ -809,7 +1258,7 @@ pub(crate) fn heap_released(start: u64) {
 }
 
 /// The host heap the descriptor at `handle` is in (made now if it was not) and its index.
-fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHeap<Metal>>, usize)> {
+fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Arc<super::list::NativeHeap<Metal>>, usize)> {
     if let Some(found) = t.host.heap_at(handle) {
         return Some(found);
     }
@@ -840,10 +1289,97 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
     }
 }
 
+/// `VICTORY_DEFER_MIRRORS` (default on; `0` mirrors each view at its call, under the lock): a
+/// view the title writes is queued, and mirrored by the next holder of `TITLE` before it does
+/// anything else ([`with_title`]). Every reader of the host's heaps holds `TITLE`, so each sees
+/// every view written before it took the lock, as before; the title's threads no longer wait for
+/// the lock at each of the 15,000 views a second they write in the world.
+fn defer_mirrors() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    record_no_title() || *ON.get_or_init(|| std::env::var_os("VICTORY_DEFER_MIRRORS").is_none_or(|v| v != "0"))
+}
+
+/// Views written and not mirrored yet, in the order written ([`defer_mirrors`]).
+static MIRRORS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static MIRRORS_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Mirrors the views queued so far, each once (a view mirrors what its record says when it is
+/// mirrored, so a second mirror of the same entry writes the same thing again), in the order they
+/// were first written. Under `TITLE`.
+fn mirror_queued(t: &mut MetalTitle) {
+    if !MIRRORS_QUEUED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _s = victory_platform::section!("mirror.queued");
+    let queued = std::mem::take(&mut *MIRRORS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut seen = std::collections::HashSet::with_capacity(queued.len());
+    for handle in queued {
+        if seen.insert(handle) {
+            mirror_now(t, handle);
+        }
+    }
+}
+
+/// Mirrors the views queued so far now, if any: before a descriptor heap's memory is freed, as
+/// the queued views read their records there.
+pub(crate) fn mirror_queued_now() {
+    if MIRRORS_QUEUED.load(Ordering::Acquire) {
+        with_title(|_| ());
+    }
+}
+
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
 pub(crate) fn mirror(handle: u64) {
-    with_title(|t| {
-        match crate::descriptor::view(handle) {
+    if defer_mirrors() {
+        if FAILED.load(Ordering::Relaxed) {
+            return;
+        }
+        MIRRORS.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        MIRRORS_QUEUED.store(true, Ordering::Release);
+        return;
+    }
+    with_title(|t| mirror_now(t, handle));
+}
+
+/// `VICTORY_MIRROR_FAST=1` (default off): [`mirror_now`] first copies the translation kept of the
+/// slot's record, before the view's texture is looked at or the record decoded.
+fn mirror_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_FAST").is_some_and(|v| v == "1"))
+}
+
+fn mirror_now(t: &mut MetalTitle, handle: u64) {
+    if mirror_fast() {
+        match t.host.mirror_try_copy(handle) {
+            super::host::FastMirror::Copied => return,
+            super::host::FastMirror::Miss(heap, index, record) => {
+                realize_view(t, crate::descriptor::view_of_record(record).as_ref());
+                if let Err(e) = t.host.mirror_known(&heap, index, handle, record) {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 3000 {
+                        tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+                    }
+                }
+                return;
+            }
+            super::host::FastMirror::NoHeap => {}
+        }
+    }
+    {
+        realize_view(t, crate::descriptor::view(handle).as_ref());
+        if let Err(e) = t.host.mirror(handle) {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 3000 {
+                tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+            }
+        }
+    }
+}
+
+/// Makes the host texture of the texture `view` names, if it has none yet; returns its key.
+fn realize_view(t: &mut MetalTitle, view: Option<&crate::descriptor::View>) -> Option<usize> {
+    {
+        match view.cloned() {
             // A texture the title placed in its own memory has no resource object: the host
             // makes one the first time a view names it.
             Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
@@ -857,33 +1393,253 @@ pub(crate) fn mirror(handle: u64) {
                     t.texture_created(key, info);
                     t.realize(key);
                 }
+                Some(key)
             }
             // A view of a texture object that no list has used yet.
             Some(
                 crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..),
             ) => {
                 t.realize(r);
+                Some(r)
             }
-            _ => {}
+            _ => None,
         }
-        if let Err(e) = t.host.mirror(handle) {
-            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 3000 {
-                tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
+    }
+}
+
+/// `ClearUnorderedAccessView*` recorded so far (texture and buffer views), for the frame log.
+static UAV_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `ClearUnorderedAccessViewUint` (`float` false) or `...Float` of the view the title made at
+/// CPU handle `cpu`: a buffer view's range set to the element `values` make, a texture view's mip
+/// and slices (inside `rects`, if any) to `values` in the view's format. In order with the list's
+/// other work, as the title recorded it.
+pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: bool, rects: &[crate::list::Rect]) {
+    use super::descriptors::Decoded;
+    use crate::descriptor::View;
+    let Some(view) = crate::descriptor::view(cpu) else {
+        warn_once("an unordered access clear of a slot without a view");
+        return;
+    };
+    with_list(this, |t, l| {
+        let key = realize_view(t, Some(&view));
+        let decoded = t.host.decode_view(&view);
+        match (decoded, key) {
+            (Some(Decoded::Buffer { addr, size, .. }), _) => {
+                let (dxgi, stride, flags) = super::descriptors::unordered_buffer_element(&view).unwrap_or((0, 0, 1));
+                let Some((pattern, words)) = super::uav_clear::buffer_pattern(dxgi, stride, flags & 1 != 0, values, float) else {
+                    warn_once("an unordered access clear of a buffer view of a format the host does not pack");
+                    return;
+                };
+                if !rects.is_empty() {
+                    warn_once("an unordered access clear of a buffer view with rectangles (cleared whole)");
+                }
+                UAV_CLEARS.fetch_add(1, Ordering::Relaxed);
+                let len = size as usize / (4 * words) * (4 * words);
+                l.list.clear_unordered_buffer(addr, len, pattern, words);
             }
+            // A view of a texture (one with no description, too: mip 0, every slice, its own
+            // format, as D3D12's null description).
+            (decoded @ (Some(Decoded::Image { .. }) | None), Some(key)) => {
+                let (mip, slices, format) = match decoded {
+                    Some(Decoded::Image { mips, slices, format, .. }) => (mips.map_or(0, |m| m.0), slices, format),
+                    _ if matches!(view, View::Unordered(_, _, None)) => (0, None, None),
+                    _ => {
+                        warn_once("an unordered access clear of a view the host does not decode");
+                        return;
+                    }
+                };
+                let (Some(texture), Some(own)) = (t.texture_of(key), t.format_of(key)) else {
+                    warn_once("an unordered access clear of a texture with no host texture");
+                    return;
+                };
+                let Some((format, value)) = super::uav_clear::texture_value(format.unwrap_or(own), values, float) else {
+                    warn_once("an unordered access clear of a texture format the host cannot write");
+                    return;
+                };
+                let desc = victory_backend::resources::ViewDesc {
+                    format,
+                    mips: (mip as usize, 1),
+                    slices: slices.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)),
+                };
+                let texture = match victory_backend::resources::ResourceBackend::create_texture_view(&t.host.backend, &texture, &desc) {
+                    Ok(v) => Arc::new(v),
+                    Err(e) => {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(error = %e, "native host drops an unordered access clear: no view of its texture (first time)"));
+                        return;
+                    }
+                };
+                UAV_CLEARS.fetch_add(1, Ordering::Relaxed);
+                trace_bump(key, 1);
+                // What the GPU wrote there is not to be uploaded over from title memory.
+                t.host.note_view_written(key);
+                l.list.clear_unordered_texture(&texture, value, rects);
+            }
+            _ => warn_once("an unordered access clear of a view the host does not decode"),
         }
     });
 }
 
 // --- list recording ---
 
+/// `VICTORY_DROP_PROGRAMS=<hash>,<hash>,...` (16-digit shader hashes, as the logs print them; unset:
+/// none): every draw and dispatch of a pipeline with one of these programs is dropped, as a
+/// refused one is (counted among the dropped work). For measuring what a pass costs, and what the
+/// picture loses without it: the title's ray-tracing structure build, say. Off by default.
+fn drop_programs() -> Option<&'static std::collections::HashSet<String>> {
+    static SET: OnceLock<Option<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_DROP_PROGRAMS").ok()?;
+        let set: std::collections::HashSet<String> =
+            v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() == 16).collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
+}
+
+/// `VICTORY_UNLOCKED_ROOT_ARGS` (default on; `0` restores the old path): `SetPipelineState` and
+/// the root constants, views and tables take only the list's own lock, not `TITLE`, when what
+/// they change is plain data of that list. They are most of the title's calls (some 20,000 a
+/// second in the world), each held `TITLE` for under a microsecond and waited some 30 for it.
+/// docs/native-host.md, "Fewer waits for `TITLE`".
+fn unlocked_root_args() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    record_no_title() || *ON.get_or_init(|| std::env::var_os("VICTORY_UNLOCKED_ROOT_ARGS").is_none_or(|v| v != "0"))
+}
+
+/// Runs `f` on a title list's recording under the list's own lock alone. Sound only for an `f`
+/// that clones and drops no `Arc` (their counts are shared with what other lists and the host
+/// hold, under `TITLE`) and calls nothing of the host: the list's lock already keeps out every
+/// other access to the list (`with_list` and `submit` take it too). No lock is taken inside it, so
+/// taking it without `TITLE` cannot deadlock with those that take `TITLE` first.
+fn with_list_alone<R>(this: This, f: impl FnOnce(&mut MetalList) -> R) -> Option<R> {
+    if this.is_null() || FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let list = crate::list::native(this);
+    let mut list = list.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut list))
+}
+
+/// `ResourceBarrier` (any barrier): the list's next dispatch runs after what it recorded before
+/// (`VICTORY_CONCURRENT_DISPATCH`). A flag of the list's own, set under its lock alone.
+pub(crate) fn barrier(this: This) {
+    with_list_alone(this, |l| l.list.barrier());
+}
+
+/// [`barrier`], logged with `what` for a traced list (`VICTORY_TRACE_DISPATCHES`).
+pub(crate) fn barrier_with(this: This, what: impl FnOnce() -> String) {
+    trace_list_event(this, || format!("barrier {}", what()));
+    barrier(this);
+}
+
+/// `VICTORY_FLUSH_IS_BARRIER=1` (default off, not measured yet: ignored, as before): the newer lists' 0x470, the
+/// title's pipeline flush, orders the list's next dispatch after the ones before it.
+pub(crate) fn flush_x(this: This, arg: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FLUSH_IS_BARRIER").is_some_and(|v| v == "1"));
+    trace_list_event(this, || format!("flush 0x470 arg={arg:#x}{}", if on { "" } else { " (ignored)" }));
+    if on {
+        barrier(this);
+    }
+}
+
+/// `VICTORY_TRACE_DISPATCHES=<hash>,...`: from `VICTORY_TRACE_DISPATCHES_FROM` seconds (default
+/// 240), a list that records a dispatch of one of these programs is traced until its reset: every
+/// dispatch it records (program, groups, whether it is ordered after the one before) and every
+/// barrier, barrier group and flush between them, as `dispatch trace` lines (20,000 at most).
+fn traced_programs() -> Option<&'static std::collections::HashSet<String>> {
+    static SET: OnceLock<Option<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let v = std::env::var("VICTORY_TRACE_DISPATCHES").ok()?;
+        let set: std::collections::HashSet<String> =
+            v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() == 16).collect();
+        (!set.is_empty()).then_some(set)
+    })
+    .as_ref()
+}
+
+static TRACED_LISTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn tracing_window() -> bool {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static FROM: OnceLock<u64> = OnceLock::new();
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let start = START.get_or_init(std::time::Instant::now);
+    let from = *FROM.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_DISPATCHES_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(240)
+    });
+    start.elapsed().as_secs() >= from && LINES.fetch_add(1, Ordering::Relaxed) < 20_000
+}
+
+fn trace_list_event(this: This, what: impl FnOnce() -> String) {
+    if traced_programs().is_none() || !TRACED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(this as usize)) {
+        return;
+    }
+    if tracing_window() {
+        tracing::info!("dispatch trace list={this:p} {}", what());
+    }
+}
+
+/// After a dispatch is recorded in `l` (title list `this`): traced as above.
+fn trace_dispatch_recorded(l: &MetalList, this: This, how: &str) {
+    let Some(set) = traced_programs() else { return };
+    let hash = crate::pipeline::native_stages(l.pipeline as This)
+        .and_then(|(stages, _)| stages.first().map(|(_, s)| s.hash.clone()))
+        .unwrap_or_else(|| format!("{:#x}", l.pipeline));
+    {
+        let mut marked = TRACED_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        if set.contains(&hash) && !marked.contains(&(this as usize)) {
+            marked.push(this as usize);
+        }
+    }
+    let barrier = match l.list.cmds.last() {
+        Some(super::list::Cmd::Dispatch { barrier, .. }) => *barrier,
+        _ => false,
+    };
+    let traced = if set.contains(&hash) { " TRACED" } else { "" };
+    trace_list_event(this, || format!("dispatch {hash}{traced} {how} ordered_after_previous={barrier}"));
+}
+
 pub(crate) fn set_pipeline(this: This, pipeline: This) {
-    with_list(this, |_, l| l.pipeline = pipeline as usize);
+    // A number: no `Arc` (the pipeline is looked up at the next draw, under the lock).
+    if unlocked_root_args() {
+        with_list_alone(this, |l| l.pipeline = pipeline as usize);
+        return;
+    }
+    with_list_nt(this, |l| l.pipeline = pipeline as usize);
 }
 
 /// The host pipeline of title pipeline `key` for a draw into `targets`, made at first use. A
 /// console pipeline's state names no target formats, so it is made again for each set of targets.
 fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> {
+    let made = pipe_made(t, key, targets);
+    if record_no_title() {
+        // What the title now caches, for the recording calls that do not take `TITLE`.
+        let cached = t.pipelines.contains_key(&key);
+        let fast = match &made {
+            Pipe::Compute(pso) => Some(Fast::Compute(pso.clone())),
+            Pipe::Render(pso, binding) => Some(Fast::Render(pso.clone(), binding.clone())),
+            _ => None,
+        };
+        if let Some(fast) = fast
+            && (cached || t.console_pipes.contains_key(&(key, targets.clone())))
+        {
+            let mut g = PIPES.write().unwrap_or_else(|e| e.into_inner());
+            let s = g.get_or_insert_default();
+            if cached {
+                s.plain.insert(key, fast);
+            } else {
+                s.console.insert((key, targets.clone()), fast);
+            }
+        }
+    }
+    made
+}
+
+fn pipe_made(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> {
+    let lookup = victory_platform::section!("pipeline.lookup");
     if let Some(p) = t.pipelines.get(&key) {
         return p.clone();
     }
@@ -891,6 +1647,16 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
     if let Some(p) = t.console_pipes.get(&console_key) {
         return p.clone();
     }
+    drop(lookup);
+    // `VICTORY_DROP_PROGRAMS`: the title's work with these programs is dropped (an experiment).
+    if let Some(drop) = drop_programs()
+        && let Some((stages, _)) = crate::pipeline::native_stages(key as This)
+        && stages.iter().any(|(_, s)| drop.contains(&s.hash))
+    {
+        t.pipelines.insert(key, Pipe::Skipped);
+        return Pipe::Skipped;
+    }
+    let _make = victory_platform::section!("pipeline.make");
     // A cold first world frame binds ~1,300 pipelines; translating them all here holds the frame
     // past the title's watchdog. Once the frame has spent its budget, a pipeline whose shaders are
     // not translated yet is put off: its work is dropped this time (not cached, so a later draw
@@ -913,9 +1679,20 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
     // A pipeline Metal is still compiling when the budget ends is put off the same way.
     t.compile_wait = compile_wait(t);
     let put_off = t.shaders.put_off;
+    let counted = (super::paths::logged() || crate::stats::collecting()).then(|| path_of(key)).flatten();
+    super::paths::take_reason();
     let (made, console) = make_pipe(t, key, targets);
+    t.made.insert(key);
     if t.shaders.put_off != put_off {
         return made;
+    }
+    if let Some((origin, kind)) = counted {
+        let why = match &made {
+            Pipe::Refused => Some(super::paths::take_reason().unwrap_or_else(|| "no reason logged".into())),
+            Pipe::Skipped => Some("a guessed slot without a vertex stage".into()),
+            _ => None,
+        };
+        super::paths::made(origin, kind, why.as_deref());
     }
     if console {
         t.console_pipes.insert(console_key, made.clone());
@@ -923,6 +1700,13 @@ fn pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Metal> 
         t.pipelines.insert(key, made.clone());
     }
     made
+}
+
+/// The device method title pipeline `key` came from and its kind, for `native::paths`.
+fn path_of(key: usize) -> Option<(super::paths::Origin, super::paths::Kind)> {
+    let origin = crate::pipeline::origin(key as This)?;
+    let (stages, _) = crate::pipeline::native_stages(key as This)?;
+    Some((origin, super::paths::Kind::of(stages.iter().map(|s| s.0))))
 }
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
@@ -993,6 +1777,7 @@ pub(crate) fn trace_drop_pipe(key: String) {
 
 /// Work dropped since the last present, by reason, for the `VICTORY_TRACE_TARGETS` frame line.
 pub(crate) fn trace_reason(why: &'static str) {
+    crate::stats::dropped(why);
     if tracing_targets() {
         let mut r = DROP_REASONS.lock().unwrap_or_else(|e| e.into_inner());
         match r.iter_mut().find(|(w, _)| *w == why) {
@@ -1044,8 +1829,15 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let (mesh, mesh_indirect, _, copies, _) = crate::list::dropped_kinds();
     let copies_recorded = COPIES[0].load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
-    let (r, heap_cleared) = with_title(|t| (t.host.backend.residency_counts(), t.host.cleared())).unwrap_or_default();
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, "native draws so far");
+    let (r, heap_cleared, [dropped_unset_root, dropped_unmapped, dropped_failed]) =
+        with_title(|t| (t.host.backend.residency_counts(), t.host.cleared(), [t.host.unset_roots(), t.host.unmapped(), t.host.failed()])).unwrap_or_default();
+    // Indirect records bounded on the GPU (`victory_metal::indirect`): sanitized, cut, run empty.
+    let s = with_title(|t| t.host.backend.indirect_sanitized()).unwrap_or_default();
+    let uav_clears = UAV_CLEARS.load(Ordering::Relaxed);
+    // The indirect light's estimate (`native::ambient`): passes run after the resolve, the
+    // radiance and the air programs.
+    let [ambient_resolve, ambient_radiance, ambient_air, ambient_cube] = with_title(|t| t.host.backend.ambient_encoded()).unwrap_or_default();
+    tracing::info!(frame, ambient_resolve, ambient_radiance, ambient_air, ambient_cube, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, indirect_sanitized = s.records, indirect_cut = s.cut, indirect_emptied = s.emptied, uav_clears, "native draws so far");
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {
         let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
@@ -1053,11 +1845,12 @@ pub(crate) fn log_draw_counts(frame: u64) {
         tracing::info!(frame, shaders_cached, shaders_translated, libraries_cached, libraries_converted, "native shader cache so far");
     }
     super::descriptor_trace::log(frame);
+    super::paths::log(frame);
 }
 
 /// A title pipeline object's host pipeline: its shaders translated for the host, then converted.
 /// The second result says the pipeline depends on the draw's targets.
-fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> (Pipe<Metal>, bool) {
+pub(crate) fn make_pipe(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> (Pipe<Metal>, bool) {
     let Some((stages, graphics)) = crate::pipeline::native_stages(key as This) else {
         return (Pipe::Refused, false);
     };
@@ -1114,6 +1907,9 @@ fn make_host_pipe(
     if stages.is_empty() && graphics.as_ref().is_some_and(|g| g.is_guessed()) {
         return Pipe::Skipped;
     }
+    if crate::pipeline::stream_pipelines() && !graphics.as_ref().is_some_and(|g| g.is_guessed()) {
+        return described_pipe(t, &stages, graphics);
+    }
     let name = stages
         .iter()
         .map(|(stage, s)| format!("{stage} {}", s.hash))
@@ -1136,7 +1932,7 @@ fn make_host_pipe(
             None => Pipe::Refused,
         },
         Some(g) if g.is_guessed() => match hosts.iter().find(|h| h.0 == "vertex") {
-            Some((_, vs)) => Pipe::Guess(Rc::new(Guessed {
+            Some((_, vs)) => Pipe::Guess(Arc::new(Guessed {
                 vs_source: stages.iter().find(|s| s.0 == "vertex").expect("a vertex stage").1.clone(),
                 vs: vs.clone(),
                 ps: hosts.iter().find(|h| h.0 == "pixel").map(|h| h.1.clone()),
@@ -1154,6 +1950,91 @@ fn make_host_pipe(
             }
         },
     }
+}
+
+/// `VICTORY_REFUSE_HASHES=<hash>[,<hash>...]`: pipelines with any of these shaders (16-hex
+/// hashes as logged) are refused as if their translation had failed, their work dropped. For
+/// tests that take one program out of a frame (did turning it on change the picture?).
+fn refused_by_switch(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("VICTORY_REFUSE_HASHES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::warn!(?list, "VICTORY_REFUSE_HASHES: pipelines with these shaders are refused");
+        }
+        list
+    });
+    list.iter().any(|h| h == hash)
+}
+
+/// With `VICTORY_STREAM_PIPELINES=1`: the host pipeline of a pipeline whose stages are D3D12's
+/// (a stream or a compute description of the title's own containers), as `native::paths::plan`
+/// says. A compute stage makes a compute pipeline whatever state a stream gave it; a mesh stage
+/// takes the vertex stage's place (the backend makes a Metal mesh pipeline of it). The page table
+/// is given to these as to guessed ones (`shaders::unsupported`).
+fn described_pipe(
+    t: &mut MetalTitle,
+    stages: &[(&'static str, Arc<crate::pipeline::Shader>)],
+    graphics: Option<super::state::Graphics>,
+) -> Pipe<Metal> {
+    let name = stages.iter().map(|(stage, s)| format!("{stage} {}", s.hash)).collect::<Vec<_>>().join(" ");
+    if let Some(h) = stages.iter().find(|(_, s)| refused_by_switch(&s.hash)) {
+        t.shaders.refuse_pipeline(&name, "refused by VICTORY_REFUSE_HASHES");
+        tracing::debug!(hash = %h.1.hash, "a pipeline refused by VICTORY_REFUSE_HASHES");
+        return Pipe::Refused;
+    }
+    let names: Vec<&str> = stages.iter().map(|s| s.0).collect();
+    let plan = match super::paths::plan(&names) {
+        Ok(p) => p,
+        Err(why) => {
+            t.shaders.refuse_pipeline(&name, why);
+            return Pipe::Refused;
+        }
+    };
+    let mut hosts = Vec::new();
+    for (stage, shader) in stages {
+        match shader.native() {
+            Ok(h) => hosts.push((*stage, h.clone())),
+            Err(e) => {
+                t.refused_translation(&name, e.to_string());
+                return Pipe::Refused;
+            }
+        }
+    }
+    let find = |stage: &str| hosts.iter().find(|h| h.0 == stage).map(|h| &*h.1);
+    let (made, record) = match plan {
+        super::paths::Plan::Compute => {
+            let made = t.compute_pipe(find("compute").expect("planned"), &name);
+            if let Pipe::Compute(pso) = &made
+                && let Some(role) = stages.iter().find(|s| s.0 == "compute").and_then(|s| s.1.ambient)
+            {
+                pso.ambient.set(Some(role));
+            }
+            (made, stages.iter().find(|s| s.0 == "compute").map(|s| super::pipeline_list::Record::Compute(s.1.hash.clone())))
+        }
+        super::paths::Plan::Render { first } => match graphics {
+            Some(g) => {
+                let made = t.render_pipe(find(first).expect("planned"), find("pixel"), &g, &name);
+                let stages = stages.iter().map(|(s, sh)| (s.to_string(), sh.hash.clone())).collect();
+                (made, Some(super::pipeline_list::Record::Render(stages, Box::new(g))))
+            }
+            None => {
+                t.shaders.refuse_pipeline(&name, "a plain graphics description (no state kept)");
+                (Pipe::Refused, None)
+            }
+        },
+    };
+    if matches!(made, Pipe::Compute(_) | Pipe::Render(..))
+        && let Some(r) = record
+    {
+        super::pipeline_list::made(r);
+    }
+    made
 }
 
 /// The shader path's counters: pipelines made and cached, refusals by reason.
@@ -1175,7 +2056,7 @@ pub fn install_compute_pipeline(key: usize, dxil: &[u8], threads: [usize; 3]) ->
 #[cfg(test)]
 pub(crate) fn install_test_render_pipeline(
     key: usize,
-    pso: Rc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>,
+    pso: Arc<<Metal as victory_backend::resources::GraphicsBackend>::RenderPipeline>,
 ) {
     with_title(|t| {
         t.pipelines.insert(key, Pipe::Render(pso, None));
@@ -1183,16 +2064,121 @@ pub(crate) fn install_test_render_pipeline(
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
-        Pipe::Compute(pso) => {
+    if record_no_title()
+        && !tracing_record_writers()
+        && with_list_nt(this, |l| {
+            let Some(Fast::Compute(pso)) = snapshot_pipe(l.pipeline, &TargetFormats::default()) else { return false };
+            l.list.set_compute_pipeline(&pso);
+            if let Err(e) = l.list.dispatch(x, y, z) {
+                tracing::warn!(error = %e, "dispatch");
+            }
+            trace_dispatch_recorded(l, this, &format!("{x}x{y}x{z}"));
+            true
+        }) == Some(true)
+    {
+        return;
+    }
+    with_list(this, |t, l| match compute_pipe(t, l.pipeline) {
+        Compute::Made(pso) => {
             trace_record_dispatch(t, l, "ran");
             l.list.set_compute_pipeline(&pso);
             if let Err(e) = l.list.dispatch(x, y, z) {
                 tracing::warn!(error = %e, "dispatch");
             }
+            trace_dispatch_recorded(l, this, &format!("{x}x{y}x{z}"));
         }
-        _ => dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")),
+        Compute::Later(later) => {
+            trace_record_dispatch(t, l, "held");
+            l.list.dispatch_later(&later, [x, y, z], None, None);
+            trace_dispatch_recorded(l, this, &format!("{x}x{y}x{z} held"));
+        }
+        Compute::None => {
+            // A frame capture keeps it, marked refused (`capture`): the oracle runs it from there.
+            if super::capture::armed() {
+                l.list.note_refused(l.pipeline, [x, y, z], None, None);
+            }
+            dropped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]"))
+        }
     });
+}
+
+/// Makes the pipelines earlier runs made (`super::pipeline_list`) on background threads: half
+/// the cores, at the utility QoS class; their builders share this backend's archive.
+fn start_pipeline_list() {
+    let _ = std::thread::Builder::new().name("pipeline-list-start".into()).spawn(|| {
+        let n = victory_platform::cpu::parallelism().map_or(4, |n| n / 2).max(1);
+        let builders = with_title(|t| (0..n).filter_map(|_| t.host.backend.pipeline_builder().ok()).collect::<Vec<_>>());
+        if let Some(b) = builders.filter(|b| !b.is_empty()) {
+            super::pipeline_list::rebuild_in_run(b);
+        }
+    });
+}
+
+/// A dispatch's host pipeline ([`compute_pipe`]).
+enum Compute {
+    Made(Arc<super::list::ComputePso<Metal>>),
+    /// Put off past the frame's budget: the dispatch is recorded with it and held until it is
+    /// made ([`super::list::LaterCompute`]).
+    Later(Arc<super::list::LaterCompute<Metal>>),
+    /// Refused, or not a compute pipeline: the dispatch is dropped.
+    None,
+}
+
+/// The host pipeline of title compute pipeline `key` for a dispatch ([`pipe`]); one put off is
+/// [`Compute::Later`] unless `VICTORY_PUT_OFF_DROPS=1` ([`hold_put_off`]).
+fn compute_pipe(t: &mut MetalTitle, key: usize) -> Compute {
+    let before = (t.shaders.put_off, PUT_OFF.load(Ordering::Relaxed));
+    match pipe(t, key, &TargetFormats::default()) {
+        Pipe::Compute(pso) => Compute::Made(pso),
+        _ if t.settle_later.is_some() && before != (t.shaders.put_off, PUT_OFF.load(Ordering::Relaxed)) => {
+            t.stats.later += 1;
+            Compute::Later(Arc::new(super::list::LaterCompute::new(key)))
+        }
+        _ => Compute::None,
+    }
+}
+
+/// `VICTORY_PUT_OFF_DROPS=1` drops a dispatch whose pipeline the frame's budget put off, as
+/// before. By default it is recorded and its list segment held until the pipeline is made
+/// ([`super::list::LaterCompute`]): dropping it lost what it writes, and a cold world entry
+/// stopped for good (docs/native-host.md, "Put-off dispatches are held, not dropped").
+fn hold_put_off() -> bool {
+    !env_set!("VICTORY_PUT_OFF_DROPS")
+}
+
+/// [`super::title::Title::settle_later`]: title compute pipeline `key` as a held dispatch's
+/// pipeline, if it is made by now. Waits for nothing: a pipeline Metal is still compiling, or
+/// whose shader is not translated yet, is `None` (asked again at the next pump), and a retry is
+/// not counted as another put-off.
+fn settle_later(t: &mut MetalTitle, key: usize) -> Option<Option<Arc<super::list::ComputePso<Metal>>>> {
+    let compute = |p: &Pipe<Metal>| match p {
+        Pipe::Compute(c) => Some(c.clone()),
+        _ => None,
+    };
+    if let Some(p) = t.pipelines.get(&key) {
+        return Some(compute(p));
+    }
+    if let Some((stages, _)) = crate::pipeline::native_stages(key as This)
+        && stages.iter().any(|(_, s)| !s.native_ready())
+    {
+        for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
+            crate::pipeline::prewarm_next(s);
+        }
+        return None;
+    }
+    let (wait, put_off) = (t.compile_wait, t.shaders.put_off);
+    t.compile_wait = std::time::Duration::ZERO;
+    let (made, console) = make_pipe(t, key, &TargetFormats::default());
+    let still = t.shaders.put_off != put_off;
+    (t.compile_wait, t.shaders.put_off) = (wait, put_off);
+    if still {
+        return None;
+    }
+    t.made.insert(key);
+    if !console {
+        t.pipelines.insert(key, made.clone());
+    }
+    Some(compute(&made))
 }
 
 /// A dispatch dropped for want of a host compute pipeline; with `VICTORY_TRACE_TARGETS`, counted
@@ -1233,6 +2219,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
             if let Err(e) = l.list.dispatch_threads(threads) {
                 tracing::warn!(error = %e, "dispatch of thread counts");
             }
+            trace_dispatch_recorded(l, this, &format!("threads {threads:?}"));
         }
         _ => dropped("a dispatch of thread counts without a host compute pipeline"),
     });
@@ -1240,7 +2227,7 @@ pub(crate) fn dispatch_threads(this: This, threads: [u32; 3]) {
 
 /// `IASetPrimitiveTopology`.
 pub(crate) fn topology(this: This, topology: u32) {
-    with_list(this, |_, l| l.topology = topology);
+    with_list_nt(this, |l| l.topology = topology);
 }
 
 /// `RSSetViewports`: the first one.
@@ -1251,7 +2238,7 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
             tracing::info!(?first, "viewport set");
         }
     }
-    with_list(this, |_, l| {
+    with_list_nt(this, |l| {
         l.list.set_viewport(first.map(|v| victory_backend::resources::Viewport {
             x: v[0],
             y: v[1],
@@ -1265,21 +2252,22 @@ pub(crate) fn viewports(this: This, first: Option<[f32; 6]>) {
 
 /// `RSSetScissorRects`: the first one (left, top, right, bottom).
 pub(crate) fn scissors(this: This, first: Option<[i32; 4]>) {
-    with_list(this, |_, l| l.list.set_scissor(first));
+    with_list_nt(this, |l| l.list.set_scissor(first));
 }
 
 pub(crate) fn blend_factor(this: This, factor: Option<[f32; 4]>) {
-    with_list(this, |_, l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
+    with_list_nt(this, |l| l.list.set_blend_factor(factor.unwrap_or([1.0; 4])));
 }
 
 pub(crate) fn stencil_ref(this: This, reference: u32) {
-    with_list(this, |_, l| l.list.set_stencil_ref(reference));
+    with_list_nt(this, |l| l.list.set_stencil_ref(reference));
 }
 
-/// `IASetIndexBuffer`: the buffer's address and whether its indices are 32 bits.
-pub(crate) fn index_buffer(this: This, view: Option<(u64, bool)>) {
-    with_list(this, |_, l| match view {
-        Some((address, wide)) => l.list.set_index_buffer(address, wide),
+/// `IASetIndexBuffer`: the buffer's address, the view's size in bytes and whether its indices are
+/// 32 bits.
+pub(crate) fn index_buffer(this: This, view: Option<(u64, u32, bool)>) {
+    with_list_nt(this, |l| match view {
+        Some((address, size, wide)) => l.list.set_index_buffer_view(address, size, wide),
         None => l.list.clear_index_buffer(),
     });
 }
@@ -1292,8 +2280,15 @@ pub(crate) struct VertexBufferView {
     stride: u32,
 }
 
+#[cfg(test)]
+impl VertexBufferView {
+    pub(crate) fn new(address: u64, size: u32, stride: u32) -> Self {
+        VertexBufferView { address, size, stride }
+    }
+}
+
 pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[VertexBufferView]) {
-    with_list(this, |_, l| {
+    with_list_nt(this, |l| {
         for i in 0..count as usize {
             let slot = start as usize + i;
             let (address, stride) = match views.get(i) {
@@ -1310,7 +2305,7 @@ pub(crate) fn vertex_buffers(this: This, start: u32, count: u32, views: &[Vertex
 }
 
 /// The host pipeline of a guessed pipeline for the targets and vertex buffers the list has bound.
-fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> Pipe<Metal> {
+pub(crate) fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> Pipe<Metal> {
     let key = format!("{:?}{rect}", l.strides);
     if let Some(p) = g.made.borrow().get(&key) {
         return p.clone();
@@ -1381,37 +2376,130 @@ fn guess(t: &mut MetalTitle, l: &MetalList, g: &Guessed<Metal>, rect: bool) -> P
     made
 }
 
+/// The host pipeline of described (not guessed) pipeline `key` for a rectangle-list draw into the
+/// list's targets with its vertex buffers: its vertex shader translated with `Options::rect_list`
+/// (`victory-shader`'s `lower::RectOut`: the body runs for the three corners and the fourth
+/// completes their outputs), its input layout read for three corners of each rectangle
+/// ([`super::state::Graphics::for_rect`]). Put off past the frame's budget as [`guess`] puts its
+/// translations off. `None`: `key` is not a title pipeline the host made (a test's).
+pub(crate) fn described_rects(t: &mut MetalTitle, l: &MetalList, key: usize) -> Option<Pipe<Metal>> {
+    if !t.made.contains(&key) {
+        return None;
+    }
+    let cache = (key, l.targets.clone(), l.strides.clone());
+    if let Some(p) = t.rect_pipes.get(&cache) {
+        return Some(p.clone());
+    }
+    let (stages, graphics) = crate::pipeline::native_stages(key as This)?;
+    let vs = stages.iter().find(|s| s.0 == "vertex")?.1.clone();
+    let graphics = graphics?;
+    let graphics = if graphics.names_targets() {
+        graphics
+    } else {
+        super::console_state::graphics_state_for(&graphics, l.targets.color.clone(), l.targets.depth)
+    };
+    let name = stages.iter().map(|(stage, s)| format!("{stage} {}", s.hash)).collect::<Vec<_>>().join(" ") + " rect";
+    let spent = frame_left().is_zero();
+    if spent && (!vs.rect_ready() || stages.iter().any(|(_, s)| !s.native_ready())) {
+        for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
+            crate::pipeline::prewarm_next(s);
+        }
+        put_off(format!("{} rect", vs.hash), move || {
+            let _ = vs.native_rect();
+        });
+        return Some(Pipe::Refused);
+    }
+    let rect_vs = match vs.native_rect() {
+        Ok(h) => h.clone(),
+        Err(e) => {
+            let e = e.to_owned();
+            t.refused_translation(&name, format!("rectangle list: {e}"));
+            t.rect_pipes.insert(cache, Pipe::Refused);
+            return Some(Pipe::Refused);
+        }
+    };
+    let ps = match stages.iter().find(|s| s.0 == "pixel").map(|s| s.1.native()) {
+        None => None,
+        Some(Ok(h)) => Some(h.clone()),
+        Some(Err(e)) => {
+            let e = e.to_owned();
+            t.refused_translation(&name, e);
+            t.rect_pipes.insert(cache, Pipe::Refused);
+            return Some(Pipe::Refused);
+        }
+    };
+    let reads = super::state::vertex_inputs(&rect_vs.dxil).unwrap_or_default();
+    let state = graphics.for_rect(&l.strides, &reads);
+    t.compile_wait = compile_wait(t);
+    let put_off = t.shaders.put_off;
+    let made = t.render_pipe(&rect_vs, ps.as_deref(), &state, &name);
+    if t.shaders.put_off == put_off {
+        t.rect_pipes.insert(cache, made.clone());
+    }
+    Some(made)
+}
+
 /// Sets the draw pipeline, topology and bindings. Returns rectangle mode for a drawable pipeline.
 /// `mesh`: the call is a mesh dispatch, which only a mesh pipeline runs (and a draw only a vertex
 /// pipeline).
+/// [`graphics`] for the common draw, without `TITLE` (`VICTORY_RECORD_NO_TITLE`): a render pipeline
+/// the title already made for these targets, not a rectangle list, nothing traced. `Err`: take the
+/// full path.
+fn graphics_fast(l: &mut MetalList) -> Result<(), ()> {
+    if !record_no_title() || tracing_targets() || present_every().is_some() || !l.targets_ready || l.topology == 17 {
+        return Err(());
+    }
+    let Some(Fast::Render(pso, binding)) = snapshot_pipe(l.pipeline, &l.targets) else { return Err(()) };
+    if pso.mesh_threads().is_some() {
+        return Err(());
+    }
+    let Some(topology) = (if l.topology == 17 { None } else { super::state::topology(l.topology) }) else { return Err(()) };
+    l.rect_ids = false;
+    l.list.set_graphics_pipeline(&pso, topology);
+    l.list.set_graphics_binding(binding);
+    Ok(())
+}
+
 fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     if !l.targets_ready {
         dropped("a draw of a pass whose render targets the host cannot make");
         trace_drop(l);
         return None;
     }
-    // A rectangle list (topology 17) of a guessed pipeline is drawn as instances of four
-    // vertices, a triangle strip, each instance a rectangle (`Options::rect_list`). A described
-    // pipeline has no fourth-corner shader translation, so it falls back to its supplied vertices
-    // drawn as triangles rather than issuing 4-vertex instanced strips.
+    // A rectangle list (topology 17) is drawn as instances of four vertices, a triangle strip,
+    // each instance a rectangle (`Options::rect_list`): a guessed pipeline's vertex shader picks
+    // a corner of its fetched attributes by the strip vertex; a described pipeline's runs its
+    // body for the three corners and completes the fourth from their outputs, and reads the
+    // vertex id (`rect_ids`). A pipeline the host did not make from the title's stages (a test's)
+    // has no container to translate again: its three vertices are drawn as a triangle.
     let rect = l.topology == 17;
     let targets = l.targets.clone();
-    let (made, rect) = match pipe(t, l.pipeline, &targets) {
-        Pipe::Guess(g) => (guess(t, l, &g, rect), rect),
-        p if rect => {
+    l.rect_ids = false;
+    let made = pipe(t, l.pipeline, &targets);
+    let described = match made {
+        Pipe::Render(..) if rect && !mesh => described_rects(t, l, l.pipeline),
+        _ => None,
+    };
+    let (made, rect) = match (made, described) {
+        (_, Some(p)) => {
             if env_set!("VICTORY_TRACE_RECTS") {
-                tracing::info!(pipeline = ?l.pipeline, kind = ?std::mem::discriminant(&p), "rect draw of a pipeline that is not guessed");
+                tracing::info!(pipeline = ?l.pipeline, made = matches!(p, Pipe::Render(..)), "rect draw of a described pipeline");
             }
-            warn_once("a rectangle-list draw of a described pipeline, drawn without its fourth corner");
+            l.rect_ids = true;
+            (p, true)
+        }
+        (Pipe::Guess(g), _) => (guess(t, l, &g, rect), rect),
+        (p @ Pipe::Render(..), _) if rect => {
+            warn_once("a rectangle-list draw of a pipeline without the title's stages, drawn as one triangle");
             (p, false)
         }
-        Pipe::Skipped => {
+        (Pipe::Skipped, _) => {
             warn_once("a draw of a guessed pipeline without a vertex stage (a mesh pipeline)");
             trace_reason("a mesh pipeline");
             trace_drop(l);
             return None;
         }
-        p => (p, false),
+        (p, _) => (p, false),
     };
     let Pipe::Render(pso, binding) = made else {
         dropped("a draw without a host render pipeline (refused or not translated)");
@@ -1429,8 +2517,8 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     let topology = if rect {
         Some(victory_backend::resources::Topology::TriangleStrip)
     } else if l.topology == 17 || mesh {
-        // Described rectangle lists draw each 3-corner rectangle as a triangle; a mesh shader
-        // declares its own topology and ignores the list's.
+        // A rectangle list of a pipeline without the title's stages draws each rectangle's three
+        // vertices as a triangle; a mesh shader declares its own topology and ignores the list's.
         Some(victory_backend::resources::Topology::Triangles)
     } else {
         super::state::topology(l.topology)
@@ -1457,7 +2545,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         let late = START.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 26;
         let n = N.fetch_add(1, Ordering::Relaxed);
         if n < 8 || (late && n % 7 == 0 && n < 4000) {
-            with_list(this, |_, l| {
+            with_list_nt(this, |l| {
                 let mut head = [0u8; 72];
                 let at = l.list.vertex_buffer_address(0);
                 let ok = at.is_some_and(|a| super::safe_read(a as *const u8, &mut head));
@@ -1467,6 +2555,20 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
     }
     // Debugging: only indexed draws (the content), not the boot passes.
     if env_set!("VICTORY_DEBUG_ONLY_INDEXED") {
+        return;
+    }
+    if with_list_nt(this, |l| {
+        graphics_fast(l).is_ok_and(|()| {
+            match l.list.draw_instanced(vertices, instances, first, first_instance) {
+                Ok(()) => {
+                    ENCODED.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => tracing::warn!(error = %e, "draw"),
+            }
+            true
+        })
+    }) == Some(true)
+    {
         return;
     }
     with_list(this, |t, l| {
@@ -1485,7 +2587,7 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
                 }
             }
             let call = if rect {
-                l.list.draw_instanced(4, vertices / 3, 0, first / 3)
+                l.list.draw_rects(vertices, instances, first, l.rect_ids)
             } else {
                 l.list.draw_instanced(vertices, instances, first, first_instance)
             };
@@ -1503,6 +2605,21 @@ pub(crate) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
 
 pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     RECORDED.fetch_add(1, Ordering::Relaxed);
+    if with_list_nt(this, |l| {
+        graphics_fast(l).is_ok_and(|()| {
+            match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
+                Ok(()) => {
+                    ENCODED.fetch_add(1, Ordering::Relaxed);
+                    crate::loading::content_drawn();
+                }
+                Err(e) => tracing::warn!(error = %e, "indexed draw"),
+            }
+            true
+        })
+    }) == Some(true)
+    {
+        return;
+    }
     with_list(this, |t, l| {
         if let Some(rect) = graphics(t, l, false) {
             if rect {
@@ -1514,6 +2631,7 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
             match l.list.draw_indexed_instanced(indices, instances, first, base, first_instance) {
                 Ok(()) => {
                     ENCODED.fetch_add(1, Ordering::Relaxed);
+                    crate::loading::content_drawn();
                     trace_present_draw(t, l);
                     l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                 }
@@ -1523,11 +2641,31 @@ pub(crate) fn draw_indexed(this: This, indices: u32, instances: u32, first: u32,
     });
 }
 
+/// `DispatchMesh(x, y, z)` of the bound mesh pipeline (`VICTORY_STREAM_PIPELINES=1`: stream mesh
+/// pipelines; the console's own mesh work comes through `ExecuteIndirect`).
+pub(crate) fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    RECORDED.fetch_add(1, Ordering::Relaxed);
+    with_list(this, |t, l| {
+        if graphics(t, l, true).is_none() {
+            return;
+        }
+        match l.list.dispatch_mesh(x, y, z) {
+            Ok(()) => {
+                ENCODED.fetch_add(1, Ordering::Relaxed);
+                crate::loading::content_drawn();
+                trace_present_draw(t, l);
+                l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+            }
+            Err(e) => tracing::warn!(error = %e, "mesh dispatch"),
+        }
+    });
+}
+
 /// `ExecuteIndirect` of a single-command signature: `max` draws or dispatches, record `i` at title
 /// address `records + i * stride`, each read on the GPU; with a count buffer at title address
 /// `count`, record `i` runs only if `i` is below the count, also read on the GPU (D3D12 runs
 /// min(count, max) records). False when the host cannot run it; the caller logs
-/// that. Rectangle lists drop here.
+/// that.
 pub(crate) fn execute_indirect(
     this: This,
     command: crate::signature::Command,
@@ -1537,6 +2675,8 @@ pub(crate) fn execute_indirect(
     count: Option<u64>,
 ) -> bool {
     use crate::signature::Command;
+    // `VICTORY_PROFILE_CALLS=1`: what no section below takes is `indirect.other`.
+    let _other = victory_platform::section!("indirect.other");
     let at = |i: u32| records + u64::from(i) * u64::from(stride);
     match command {
         Command::DispatchMesh => {
@@ -1546,6 +2686,7 @@ pub(crate) fn execute_indirect(
                     return;
                 }
                 if tracing_record_writers() {
+                    let _s = victory_platform::section!("indirect.read_title");
                     let zero = (0..max)
                         .filter(|&i| super::textures::read_memory(at(i) as *const u8, 4).iter().all(|&b| b == 0))
                         .count() as u64;
@@ -1554,10 +2695,12 @@ pub(crate) fn execute_indirect(
                     n[0] += u64::from(max);
                     n[1] += zero;
                 }
+                let _s = victory_platform::section!("indirect.record.mesh");
                 for i in 0..max {
                     match l.list.dispatch_mesh_indirect(at(i), count.map(|c| (c, i))) {
                         Ok(()) => {
                             ENCODED.fetch_add(1, Ordering::Relaxed);
+                            crate::loading::content_drawn();
                             l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                         }
                         Err(e) => tracing::warn!(error = %e, "indirect mesh dispatch"),
@@ -1568,10 +2711,11 @@ pub(crate) fn execute_indirect(
             true
         }
         Command::Dispatch => {
-            with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
-                Pipe::Compute(pso) => {
+            with_list(this, |t, l| match compute_pipe(t, l.pipeline) {
+                Compute::Made(pso) => {
                     trace_record_dispatch(t, l, "ran");
                     l.list.set_compute_pipeline(&pso);
+                    let _s = victory_platform::section!("indirect.record.dispatch");
                     for i in 0..max {
                         let r = match count {
                             Some(c) => l.list.dispatch_indirect_counted(at(i), c, i),
@@ -1580,23 +2724,54 @@ pub(crate) fn execute_indirect(
                         if let Err(e) = r {
                             tracing::warn!(error = %e, "indirect dispatch");
                         }
+                        trace_dispatch_recorded(l, this, &format!("indirect {i}/{max}"));
                     }
                 }
-                _ => dropped_dispatch(t, l, "indirect"),
+                Compute::Later(later) => {
+                    trace_record_dispatch(t, l, "held");
+                    for i in 0..max {
+                        l.list.dispatch_later(&later, [0; 3], Some(at(i)), count.map(|c| (c, i)));
+                    }
+                }
+                Compute::None => {
+                    if super::capture::armed() {
+                        for i in 0..max {
+                            l.list.note_refused(l.pipeline, [0; 3], Some(at(i)), count.map(|c| (c, i)));
+                        }
+                    }
+                    dropped_dispatch(t, l, "indirect")
+                }
             });
             true
         }
         Command::Draw | Command::DrawIndexed => {
             RECORDED.fetch_add(u64::from(max), Ordering::Relaxed);
             with_list(this, |t, l| match graphics(t, l, false) {
-                // shortcut: a rectangle list's records count vertices of three-corner rectangles;
-                // drawing them needs the counts rewritten on the GPU first.
+                // A rectangle list's records count vertices of three-corner rectangles: each is
+                // rewritten on the GPU, before the pass, into the host's record of four-vertex
+                // instances (`NativeList::draw_rects_indirect`); an indexed one's vertices are
+                // gathered through its index buffer.
                 Some(true) => {
-                    dropped("an indirect rectangle-list draw");
-                    trace_drop(l);
+                    let indexed = command == Command::DrawIndexed;
+                    let _s = victory_platform::section!("indirect.record.rects");
+                    for i in 0..max {
+                        match l.list.draw_rects_indirect(at(i), indexed, count.map(|c| (c, i)), &l.strides, l.rect_ids) {
+                            Ok(()) => {
+                                ENCODED.fetch_add(1, Ordering::Relaxed);
+                                crate::loading::content_drawn();
+                                l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
+                            }
+                            Err(e) => {
+                                tracing::debug!(error = %e, "indirect rectangle-list draw");
+                                dropped("an indirect rectangle-list draw the host cannot rewrite");
+                                trace_drop(l);
+                            }
+                        }
+                    }
                     true
                 }
                 Some(false) => {
+                    let _s = victory_platform::section!("indirect.record.draw");
                     for i in 0..max {
                         let indexed = command == Command::DrawIndexed;
                         let r = match count {
@@ -1606,6 +2781,7 @@ pub(crate) fn execute_indirect(
                         match r {
                             Ok(()) => {
                                 ENCODED.fetch_add(1, Ordering::Relaxed);
+                                crate::loading::content_drawn();
                                 l.target_keys.iter().for_each(|&k| trace_bump(k, 0));
                             }
                             Err(e) => tracing::warn!(error = %e, "indirect draw"),
@@ -1621,27 +2797,98 @@ pub(crate) fn execute_indirect(
 }
 
 pub(crate) fn root_constants(this: This, compute: bool, slot: u32, offset: u32, words: &[u32]) {
-    with_list(this, |_, l| {
+    let set = |l: &mut MetalList| {
         l.list
             .set_root_constants_at(compute, slot as usize, offset as usize, words)
-    });
+    };
+    // Words replace words or a view: plain data. A table there holds a heap's `Arc`, which only the
+    // lock may drop.
+    if unlocked_root_args()
+        && with_list_alone(this, |l| {
+            let alone = !l.list.root_holds_table(compute, slot as usize);
+            if alone {
+                set(l);
+            }
+            alone
+        }) == Some(true)
+    {
+        return;
+    }
+    with_list_nt(this, |l| set(l));
 }
 
 pub(crate) fn root_view(this: This, compute: bool, slot: u32, address: u64) {
-    with_list(this, |_, l| {
+    let set = |l: &mut MetalList| {
         if compute {
             l.list.set_compute_root_view(slot as usize, address)
         } else {
             l.list.set_graphics_root_view(slot as usize, address)
         }
-    });
+    };
+    if unlocked_root_args()
+        && with_list_alone(this, |l| {
+            let alone = !l.list.root_holds_table(compute, slot as usize);
+            if alone {
+                set(l);
+            }
+            alone
+        }) == Some(true)
+    {
+        return;
+    }
+    with_list_nt(this, |l| set(l));
 }
 
 pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
+    let side = usize::from(compute);
+    // Another entry of the heap the slot already names, set under the lock while no heap was made
+    // or dropped since and no other heap overlaps it: what `heap_of` would give (`heap_at` finds
+    // that heap, the only one there), with no `Arc` cloned or dropped.
+    if unlocked_root_args()
+        && with_list_alone(this, |l| {
+            l.table_heaps[side].get(slot as usize) == Some(&super::host::heap_changes())
+                && l.list.retarget_root_table(compute, slot as usize, handle)
+        }) == Some(true)
+    {
+        return;
+    }
+    // Without `TITLE`: the heap the host already has for `handle`. The count is read before the
+    // lookup, so a change in between leaves a stamp older than it, which only costs a look again.
+    if record_no_title()
+        && let Some(host) = HOST.get()
+    {
+        let seen = super::host::heap_changes();
+        if let Some((heap, index)) = host.heap_at(handle) {
+            let seen = if host.heap_alone(&heap) { seen } else { 0 };
+            let set = with_list_alone(this, |l| {
+                let gens = &mut l.table_heaps[side];
+                if gens.len() <= slot as usize {
+                    gens.resize(slot as usize + 1, 0);
+                }
+                gens[slot as usize] = seen;
+                if compute {
+                    l.list.set_compute_root_table(slot as usize, &heap, index)
+                } else {
+                    l.list.set_graphics_root_table(slot as usize, &heap, index)
+                }
+            });
+            if set.is_some() {
+                return;
+            }
+        }
+    }
     with_list(this, |t, l| {
         let Some((heap, index)) = heap_of(t, handle) else {
             return;
         };
+        // This host's heaps change only under `TITLE`, which is held, so the count read now is
+        // one they stay as checked for (a change to another host's only moves it on).
+        let seen = if t.host.heap_alone(&heap) { super::host::heap_changes() } else { 0 };
+        let gens = &mut l.table_heaps[side];
+        if gens.len() <= slot as usize {
+            gens.resize(slot as usize + 1, 0);
+        }
+        gens[slot as usize] = seen;
         if compute {
             l.list.set_compute_root_table(slot as usize, &heap, index)
         } else {
@@ -1652,6 +2899,26 @@ pub(crate) fn root_table(this: This, compute: bool, slot: u32, handle: u64) {
 
 /// `SetDescriptorHeaps`: the title's heap objects.
 pub(crate) fn set_heaps(this: This, heaps: &[This]) {
+    if record_no_title()
+        && let Some(host) = HOST.get()
+    {
+        let (mut views, mut samplers, mut all) = (None, None, true);
+        for &h in heaps {
+            let Some((start, sampler, _)) = crate::descriptor::span(h) else { continue };
+            let Some((heap, _)) = host.heap_at(start) else {
+                all = false;
+                break;
+            };
+            if sampler {
+                samplers = Some(heap);
+            } else {
+                views = Some(heap);
+            }
+        }
+        if all && with_list_alone(this, |l| l.list.set_heaps(views.as_ref(), samplers.as_ref())).is_some() {
+            return;
+        }
+    }
     with_list(this, |t, l| {
         let (mut views, mut samplers) = (None, None);
         for &h in heaps {
@@ -1690,7 +2957,7 @@ pub(crate) fn copy_buffer(this: This, dst: (This, u64), src: (This, u64), len: u
 
 /// `CopyMemoryToMemoryX` and buffer copies: title addresses.
 pub(crate) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
-    with_list(this, |_, l| {
+    with_list_nt(this, |l| {
         l.list.copy_buffer_region(dst, src, len as usize);
     });
 }
@@ -2049,7 +3316,7 @@ pub(crate) fn write_value(this: This, address: u64, value: u64, bytes: usize) ->
         let inside = pools().resolve(address, bytes as u64).is_some();
         tracing::warn!("list write {value:#x} ({bytes} bytes) at {address:#x}, in a pool: {inside}, list {this:p}");
     }
-    with_list(this, |_, l| l.list.write_value(address, value, bytes)).is_some()
+    with_list_nt(this, |l| l.list.write_value(address, value, bytes)).is_some()
 }
 
 /// A wait for a memory value, recorded at the current position of the list.
@@ -2057,20 +3324,365 @@ pub(crate) fn wait_value(this: This, w: Wait) {
     if env_set!("VICTORY_TRACE_WRITES") {
         tracing::warn!("list wait at {:#x} cmp {} ref {:#x}, list {this:p}", w.address, w.comparison, w.reference);
     }
-    with_list(this, |_, l| l.wait(w));
+    with_list_nt(this, |l| l.wait(w));
+}
+
+/// Keeps `what` until the GPU is past all work queues were given so far ([`Title::retire`]);
+/// without a GPU it goes at once.
+pub(crate) fn retire(what: Box<dyn std::any::Any>) {
+    // Behind the submissions still queued, which may use it (`VICTORY_SUBMIT_THREAD`).
+    if submit_thread() {
+        send(Job::Retire(what));
+        return;
+    }
+    let mut what = Some(what);
+    with_title(|t| t.retire(what.take().expect("once")));
+}
+
+/// `VICTORY_SUBMIT_THREAD=1` (default off while it is measured): `ExecuteCommandLists` takes the
+/// lists' commands as they are and returns; a "victory submit" thread brings the textures in step,
+/// prepares, encodes and commits them. A queue's Signal and Wait, `PresentX` and the retiring of a
+/// list's upload memory go through the same line, in the order the title made them. Each
+/// submission held the calling title thread for about 18 ms in the world (texture sync, then the
+/// lists' preparation and encoding under `TITLE`). Sound as on the console: a title releases,
+/// rewrites or reuses what submitted work reads only after a fence says the GPU is past it, and
+/// fence values reach the title only from the GPU; a list may be reset and recorded again at once,
+/// so its commands are copied at the call. Releasing a queue or a fence waits for the line first.
+fn submit_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_THREAD").is_some_and(|v| v == "1"))
+}
+
+/// The lists' segments as recorded now. Under `TITLE` (it clones their `Arc`s).
+fn snapshot(lists: &[This]) -> Vec<(MetalNativeList, Vec<Wait>)> {
+    let mut segments = Vec::new();
+    for &l in lists.iter().filter(|l| !l.is_null()) {
+        let list = crate::list::native(l);
+        let made = list.lock().unwrap_or_else(|e| e.into_inner()).segments();
+        if victory_platform::frame::enabled() {
+            use victory_platform::frame::{Call, count, count_n};
+            let commands: usize = made.iter().map(|(s, _)| s.cmds.len()).sum();
+            count(Call::ListsExecuted);
+            count_n(Call::ListCommands, commands as u64);
+            if commands == 0 {
+                count(Call::ListsEmpty);
+                // One empty list per frame: the first 256 bytes of its object, once (VICTORY_PROFILE=1).
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                let frame = crate::queue::presented();
+                if LAST.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+                    // SAFETY: a live list object, at least 256 bytes (its record).
+                    let head = unsafe { std::slice::from_raw_parts(l as *const u8, 256) };
+                    let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
+                    tracing::info!(frame, list = l as usize, "profile empty list header: {hex}");
+                }
+            }
+        }
+        segments.extend(made);
+    }
+    segments
+}
+
+type MetalNativeList = super::list::NativeList<Metal>;
+
+/// Work for the submit thread, in the title's order.
+enum Job {
+    Submit(usize, Vec<(MetalNativeList, Vec<Wait>)>),
+    Signal(usize, usize, u64, u64),
+    Wait(usize, usize, u64, u64),
+    Present(usize, usize),
+    Retire(Box<dyn std::any::Any>),
+}
+
+struct Queued(Job);
+// SAFETY: the `Arc`s in a job are only moved between threads; they are cloned, used and dropped
+// under `TITLE` (`run_job`), as everywhere.
+unsafe impl Send for Queued {}
+
+/// The line (jobs, and whether one is being run), what the thread waits on, and what senders and
+/// drainers wait on.
+static LINE: (Mutex<(std::collections::VecDeque<Queued>, bool)>, std::sync::Condvar, std::sync::Condvar) =
+    (Mutex::new((std::collections::VecDeque::new(), false)), std::sync::Condvar::new(), std::sync::Condvar::new());
+/// The submit line as an object of the frame profiler's wait chain.
+const LINE_OBJ: u64 = 0x5375_626d_6974;
+/// Jobs queued at most: a sender waits beyond that.
+const LINE_ROOM: usize = 64;
+
+fn send(job: Job) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory submit".into()).spawn(serve);
+    });
+    let mut line = LINE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if line.0.len() >= LINE_ROOM {
+        let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::HostWait, LINE_OBJ);
+        while line.0.len() >= LINE_ROOM {
+            line = LINE.2.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    line.0.push_back(Queued(job));
+    LINE.1.notify_one();
+}
+
+/// The textures a submission reads (`Title::sync_jobs`). With the probe thread
+/// (`textures::PROBE_THREAD`), the hot and blank textures are not probed here, under `TITLE`:
+/// this asks the thread for a sweep and waits for it while its sweeps are short ([`PROBE_FENCE`]:
+/// a few textures, as at boot, where a movie plane decoded just before the submission must be in
+/// it), then takes what the sweeps found. Never under `TITLE`.
+fn texture_jobs() -> Vec<super::textures::Job> {
+    if !super::textures::PROBE_THREAD.on() {
+        return with_title(|t| {
+            let _s = victory_platform::section!("submit.texture.jobs");
+            t.sync_jobs()
+        })
+        .unwrap_or_default();
+    }
+    probe_fence();
+    with_title(|t| {
+        let _s = victory_platform::section!("submit.texture.jobs");
+        t.sync_jobs_probed()
+    })
+    .unwrap_or_default()
+}
+
+/// The probe thread's sweeps: asked for, started (the last request a sweep covers), done, and how
+/// long the last one took.
+struct ProbeLine {
+    asked: u64,
+    started: u64,
+    done: u64,
+    last: std::time::Duration,
+}
+
+static PROBES: (Mutex<ProbeLine>, std::sync::Condvar) =
+    (Mutex::new(ProbeLine { asked: 0, started: 0, done: 0, last: std::time::Duration::ZERO }), std::sync::Condvar::new());
+/// A submission waits this long at most for a sweep begun after it asked, and only while the last
+/// sweep took no longer (in the world a sweep is tens of milliseconds: there it takes what the
+/// sweeps so far found, as the round-robin probes at submission reached a texture only every few
+/// dozen submissions).
+const PROBE_FENCE: std::time::Duration = std::time::Duration::from_micros(500);
+/// Time a sweep spends on each of the two lists (hot, blank), resuming where the last one stopped.
+const PROBE_SWEEP: std::time::Duration = std::time::Duration::from_millis(20);
+/// A sweep starts at the latest this long after the last one when no submission asks.
+const PROBE_IDLE: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn probe_fence() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory texture probe".into()).spawn(probe_serve);
+    });
+    let _s = victory_platform::section!("submit.texture.fence");
+    let mut line = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+    line.asked += 1;
+    let want = line.asked;
+    PROBES.1.notify_all();
+    if line.last > PROBE_FENCE {
+        return;
+    }
+    let until = std::time::Instant::now() + PROBE_FENCE;
+    while line.done < want {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        line = PROBES.1.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// The probe thread: sweeps of the hot and blank textures' probes, copied under `TITLE`, probed
+/// without it, taken back under it; paced to at most a third of a core.
+fn probe_serve() {
+    let mut scratch = Vec::new();
+    loop {
+        let sweep = {
+            let mut line = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+            let until = std::time::Instant::now() + PROBE_IDLE;
+            while line.asked == line.started {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                line = PROBES.1.wait_timeout(line, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            line.started = line.asked;
+            line.started
+        };
+        let began = std::time::Instant::now();
+        if let Some(mut plan) = with_title(|t| t.probe_plan()).flatten() {
+            plan.run(PROBE_SWEEP, &mut scratch);
+            with_title(|t| t.probe_apply(plan));
+        }
+        let took = began.elapsed();
+        {
+            let mut line = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
+            (line.done, line.last) = (sweep, took);
+            PROBES.1.notify_all();
+        }
+        std::thread::sleep(took * 2);
+    }
+}
+
+/// Waits until every job sent so far has run (`VICTORY_SUBMIT_THREAD`; nothing to wait for
+/// otherwise). Never under `TITLE`.
+pub(crate) fn drain() {
+    if !submit_thread() {
+        return;
+    }
+    let mut line = LINE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !line.0.is_empty() || line.1 {
+        let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::HostWait, LINE_OBJ);
+        while !line.0.is_empty() || line.1 {
+            line = LINE.2.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn serve() {
+    loop {
+        let job = {
+            let mut line = LINE.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = line.0.pop_front() {
+                    line.1 = true;
+                    LINE.2.notify_all();
+                    break job;
+                }
+                let _idle = victory_platform::frame::Span::wait(victory_platform::frame::Col::HostIdle, 0);
+                line = LINE.1.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        run_job(job.0);
+        victory_platform::frame::chain::signalled(LINE_OBJ);
+        let mut line = LINE.0.lock().unwrap_or_else(|e| e.into_inner());
+        line.1 = false;
+        LINE.2.notify_all();
+    }
+}
+
+/// `VICTORY_UPLOAD_OFF_TITLE=1` (default off while it is measured): the submit thread copies the
+/// detiled texels into the Metal textures after it let go of `TITLE`; under it only the
+/// bookkeeping of `sync_apply` stays. The uploads still finish before the submission's own
+/// `with_title` (same thread, in order), so the lists encoded after them see the new content.
+fn upload_off_title() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_set!("VICTORY_UPLOAD_OFF_TITLE"))
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Submit(queue, segments) => {
+            let _other = victory_platform::section!("submit.other");
+            let jobs = texture_jobs();
+            for batch in super::textures::batches(jobs) {
+                let prepared = {
+                    let _s = victory_platform::section!("submit.texture.prepare");
+                    super::textures::prepare(&batch)
+                };
+                if upload_off_title() {
+                    // The bookkeeping under `TITLE`, the copies into the Metal textures after it.
+                    let mut uploads = Vec::new();
+                    let mut backend: Option<*const Metal> = None;
+                    with_title(|t| {
+                        let _s = victory_platform::section!("submit.texture.upload");
+                        t.sync_apply_with(prepared, Some(&mut uploads));
+                        backend = Some(&t.host.backend as *const Metal);
+                    });
+                    if let Some(b) = backend.filter(|_| !uploads.is_empty()) {
+                        let _s = victory_platform::section!("submit.texture.upload.off");
+                        // SAFETY: the title's host lives in a static for the rest of the process
+                        // and is never replaced once made; `upload_texture` takes `&self`, and
+                        // Metal takes `replaceRegion` from any thread.
+                        super::textures::upload_deferred(unsafe { &*b }, uploads);
+                    }
+                } else {
+                    with_title(|t| {
+                        let _s = victory_platform::section!("submit.texture.upload");
+                        t.sync_apply(prepared)
+                    });
+                }
+            }
+            let mut segments = Some(segments);
+            with_title(|t| {
+                if t.ensure_queue(queue).is_ok() {
+                    t.submit_synced(queue, segments.take().expect("once"));
+                }
+                // Dropped here, under the lock, if the queue could not be made.
+                drop(segments.take());
+            });
+        }
+        Job::Signal(queue, fence, initial, value) => {
+            with_title(|t| {
+                let _ = t.ensure_queue(queue);
+                t.signal_queue(queue, fence, initial, value);
+            });
+        }
+        Job::Wait(queue, fence, initial, value) => {
+            with_title(|t| {
+                let _ = t.ensure_queue(queue);
+                t.wait_queue(queue, fence, initial, value);
+            });
+        }
+        Job::Present(queue, resource) => present_now(queue, resource),
+        Job::Retire(what) => {
+            let mut what = Some(what);
+            with_title(|t| t.retire(what.take().expect("once")));
+        }
+    }
+}
+
+/// `VICTORY_DEFER_LIST_RESETS` (default on; `0` resets under `TITLE`): `Reset` swaps the list's
+/// recording for an empty one under the list's own lock and queues the old one, which the next
+/// holder of `TITLE` drops ([`with_title`]). Moving the recording moves its `Arc`s without
+/// touching their counts, and their drop is still under the lock. A list's reset waited about
+/// 1.7 ms for `TITLE` (behind a submission's hold), at the start of each recording.
+fn defer_list_resets() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFER_LIST_RESETS").is_none_or(|v| v != "0"))
+}
+
+/// A recording a reset let go, to be dropped under `TITLE`.
+struct Recorded(MetalList);
+// SAFETY: only moved between threads; its `Arc`s are dropped under `TITLE` ([`drop_queued`]).
+unsafe impl Send for Recorded {}
+
+static RESETS: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
+static RESETS_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Drops the recordings resets let go of so far. Under `TITLE`.
+fn drop_queued() {
+    if !RESETS_QUEUED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _s = victory_platform::section!("reset.queued");
+    drop(std::mem::take(&mut *RESETS.lock().unwrap_or_else(|e| e.into_inner())));
 }
 
 /// `Reset`: forgets what was recorded (the host objects it named go with it, under the lock).
 pub(crate) fn reset_list(this: This) {
-    with_list(this, |_, l| l.reset());
+    if traced_programs().is_some() {
+        trace_list_event(this, || "reset".to_string());
+        TRACED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|&l| l != this as usize);
+    }
+    if defer_list_resets() {
+        // `take` moves the recording out and leaves the default one, which holds no `Arc`.
+        let reset = with_list_alone(this, |l| {
+            let old = std::mem::take(l);
+            RESETS.lock().unwrap_or_else(|e| e.into_inner()).push(Recorded(old));
+            RESETS_QUEUED.store(true, Ordering::Release);
+        });
+        if reset.is_some() {
+            return;
+        }
+    }
+    with_list_nt(this, |l| l.reset());
 }
 
-/// Drops a list object, whose `Rc`s must be dropped under the lock.
-pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
+/// Drops a list object, whose `Arc`s must be dropped under the lock: `f` gets the host, if there
+/// is one, so that it can retire what the list owned without locking again.
+pub(crate) fn locked<R>(f: impl FnOnce(Option<&mut MetalTitle>) -> R) -> R {
     let mut f = Some(f);
-    match with_title(|_| (f.take().expect("once"))()) {
+    match with_title(|t| (f.take().expect("once"))(Some(t))) {
         Some(r) => r,
-        None => (f.take().expect("not run"))(),
+        None => (f.take().expect("not run"))(None),
     }
 }
 

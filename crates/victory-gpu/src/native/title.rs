@@ -17,7 +17,6 @@ use super::list::{Binding, ComputePso, NativeList};
 use super::memory::PoolTable;
 use crate::hold::{Held, Item, ValueWait, World};
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use victory_backend::resources::{Format, GraphicsBackend, PresentBackend};
 
@@ -67,6 +66,15 @@ pub struct TitleList<B: GraphicsBackend> {
     /// its draw, and the title resources bound as targets (for the target trace).
     pub strides: Vec<u32>,
     pub target_keys: Vec<usize>,
+    /// The pipeline the last draw set draws rectangle lists by the vertex id
+    /// (`NativeList::draw_rects`'s `vertex_ids`: a described pipeline's rectangle-list
+    /// translation).
+    pub rect_ids: bool,
+    /// By root slot (graphics, then compute): the [`super::host::heap_changes`] count at which the
+    /// slot's table was set under the lock from a heap no other heap overlaps, 0 if it was not.
+    /// While the count is the same, `glue::root_table` may point the slot at another entry of that
+    /// heap without the lock.
+    pub table_heaps: [Vec<u64>; 2],
 }
 
 /// The formats of a draw's bound colour and depth targets.
@@ -89,6 +97,8 @@ impl<B: GraphicsBackend> Default for TitleList<B> {
             targets_ready: true,
             strides: Vec::new(),
             target_keys: Vec::new(),
+            rect_ids: false,
+            table_heaps: Default::default(),
         }
     }
 }
@@ -134,6 +144,11 @@ pub struct Stats {
     pub refused: u64,
     /// Segments that waited for a memory value before they ran.
     pub waited: u64,
+    /// Of those, segments let go by the order of a committed write (`VICTORY_HELD_BY_ORDER`).
+    pub ordered: u64,
+    /// Dispatches recorded with a put-off pipeline (`list::LaterCompute`), held until it was
+    /// made.
+    pub later: u64,
     /// Title textures detiled (again) because their memory changed.
     pub detiles: u64,
     /// Textures whose layout the host cannot detile (counted once per content).
@@ -142,12 +157,12 @@ pub struct Stats {
 
 /// What a title pipeline object became on the host.
 pub enum Pipe<B: GraphicsBackend> {
-    Compute(Rc<ComputePso<B>>),
+    Compute(Arc<ComputePso<B>>),
     /// With the argument layout of its translated shaders (none: the title's root as it is).
-    Render(Rc<B::RenderPipeline>, Option<Rc<Binding>>),
+    Render(Arc<B::RenderPipeline>, Option<Arc<Binding>>),
     /// A guessed graphics pipeline (`VICTORY_GUESS_GRAPHICS`): made, per target formats and
     /// vertex strides, at its draws.
-    Guess(Rc<Guessed<B>>),
+    Guess(Arc<Guessed<B>>),
     /// A guessed graphics slot without a vertex producer.
     #[cfg(target_os = "macos")]
     Skipped,
@@ -184,17 +199,121 @@ pub struct Guessed<B: GraphicsBackend> {
 
 /// An operation that must keep its place between list submissions in the held FIFO.
 enum QueuedAction<B: PresentBackend> {
-    Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
-    Present(Rc<B::Queue>, Rc<B::Surface>, Rc<B::Texture>),
+    Signal(Arc<B::Queue>, Arc<B::Fence>, u64),
+    Present(Arc<B::Queue>, Arc<B::Surface>, Arc<B::Texture>),
+    /// A frame boundary for the frame capture (`native::capture`): title texture `key` is
+    /// presented next on this queue.
+    Mark(usize),
+}
+
+/// What [`Title::retire`] keeps, and the values its fences must reach first.
+type Retired<F> = (Vec<(Arc<F>, u64)>, Box<dyn std::any::Any>);
+
+/// `VICTORY_ENCODE_OFF_TITLE=1` (default off): `pump` decides what runs and in what order under
+/// `TITLE` (the ticket: queue order, copy-back and value-write bookkeeping, waits and signals),
+/// then puts each piece in the [`Outbox`]; the thread that let go of `TITLE` prepares, encodes and
+/// commits them, one thread at a time, in ticket order. Not used while a frame capture is
+/// recording or with texture copy-back on (both read state a piece changes).
+pub(crate) fn encode_off_title() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ENCODE_OFF_TITLE").is_some_and(|v| v == "1"))
+}
+
+/// One piece of work for a queue, as `capture::run` takes it, owning what it uses.
+pub(crate) struct Piece<B: PresentBackend> {
+    queue: Arc<B::Queue>,
+    lists: Vec<Arc<NativeList<B>>>,
+    waits: Vec<(Arc<B::Fence>, u64)>,
+    signals: Vec<(Arc<B::Fence>, u64)>,
+}
+
+/// Pieces ticketed under `TITLE`, in ticket order, and the lock that makes one thread encode them
+/// at a time in that order (Metal's in-queue order follows encode order). Lock order is always
+/// `TITLE` then `encode`; the thread holding `encode` never takes `TITLE`.
+pub(crate) struct Outbox<B: PresentBackend> {
+    host: Arc<NativeHost<B>>,
+    items: std::sync::Mutex<std::collections::VecDeque<Piece<B>>>,
+    encode: std::sync::Mutex<()>,
+    refused: std::sync::atomic::AtomicU64,
+}
+
+impl<B: PresentBackend> Outbox<B> {
+    fn new(host: Arc<NativeHost<B>>) -> Self {
+        Outbox { host, items: Default::default(), encode: Default::default(), refused: Default::default() }
+    }
+
+    /// Under `TITLE`: the next ticket.
+    fn push(&self, p: Piece<B>) {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).push_back(p);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn take_refused(&self) -> u64 {
+        self.refused.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn run_all(&self) {
+        loop {
+            let Some(p) = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { return };
+            let refs: Vec<&NativeList<B>> = p.lists.iter().map(|l| &**l).collect();
+            let waits: Vec<(&B::Fence, u64)> = p.waits.iter().map(|(f, v)| (&**f, *v)).collect();
+            let signals: Vec<(&B::Fence, u64)> = p.signals.iter().map(|(f, v)| (&**f, *v)).collect();
+            if let Err(e) = self.host.execute_lists(&p.queue, &refs, &waits, &signals, super::host::list_threads()) {
+                self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(error = %e, "a piece of title work was refused");
+            }
+        }
+    }
+
+    /// Without `TITLE`: encodes what is ticketed unless another thread is at it, which then takes
+    /// what this caller added before it lets go of the lock.
+    pub(crate) fn help(&self) {
+        loop {
+            match self.encode.try_lock() {
+                Ok(g) => {
+                    self.run_all();
+                    drop(g);
+                }
+                Err(std::sync::TryLockError::Poisoned(g)) => {
+                    self.run_all();
+                    drop(g);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
+            if self.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Everything ticketed so far is committed when this returns (the caller may hold `TITLE`).
+    pub(crate) fn flush(&self) {
+        let g = self.encode.lock().unwrap_or_else(|e| e.into_inner());
+        self.run_all();
+        drop(g);
+    }
 }
 
 pub struct Title<B: PresentBackend> {
-    pub host: NativeHost<B>,
+    pub host: Arc<NativeHost<B>>,
+    /// `VICTORY_ENCODE_OFF_TITLE=1`: pieces of work ticketed under `TITLE`, prepared, encoded and
+    /// committed after it is let go ([`Outbox`]).
+    pub(super) outbox: Arc<Outbox<B>>,
     /// Host pipelines by title pipeline object, made at first use.
     pub pipelines: HashMap<usize, Pipe<B>>,
     /// Host pipelines of the console's pipelines (whose state names no target formats) by title
     /// pipeline object and the targets of the draw ([`super::console_state`]).
     pub console_pipes: HashMap<(usize, TargetFormats), Pipe<B>>,
+    /// Host pipelines of described pipelines (not guessed) for rectangle-list draws, their vertex
+    /// shader translated with `Options::rect_list` (`glue::described_rects`), by title pipeline
+    /// object, the targets and the bound vertex strides.
+    pub rect_pipes: HashMap<(usize, TargetFormats, Vec<u32>), Pipe<B>>,
+    /// The title pipeline objects host pipelines were made for (not installed by a test), whose
+    /// stages a rectangle-list draw can translate again.
+    pub made: std::collections::HashSet<usize>,
     /// Host pipelines of compute pipelines dispatched with thread counts (`DispatchX`), whose
     /// shader is translated for that, by title pipeline object.
     pub thread_pipes: HashMap<usize, Pipe<B>>,
@@ -209,7 +328,10 @@ pub struct Title<B: PresentBackend> {
     pub(super) back: super::textures::Back<B>,
     /// Sampled textures realized but not yet uploaded once.
     pub(super) unloaded: std::collections::HashSet<usize>,
-    /// Keys of textures currently in the fast per-submission probe set (`hot > 0`).
+    /// Submission sync serial advanced by `Title::sync_jobs_within`, used to expire `hot_keys`
+    /// after `HOT` submissions even when a round-robin probe budget cannot visit all of them.
+    pub(super) sync_serial: u64,
+    /// Keys of textures currently in the fast per-submission probe set (`hot_until > 0`).
     pub(super) hot_keys: Vec<usize>,
     /// Round-robin cursor into `hot_keys` when the time budget ends before all are probed.
     pub(super) hot_cursor: usize,
@@ -218,33 +340,168 @@ pub struct Title<B: PresentBackend> {
     pub(super) blank_cursor: usize,
     /// Reusable scratch buffer for hot-texture probes (avoids per-submission allocations).
     pub(super) probe_buf: Vec<u8>,
+    /// Textures the probes without the host's lock found changed (`textures::ProbePlan`), for the
+    /// next submission.
+    pub(super) probed: HashMap<usize, super::texture_churn::Why>,
     /// Where `Present` shows frames, if the app gave a layer.
-    pub(super) surface: Option<Rc<B::Surface>>,
+    pub(super) surface: Option<Arc<B::Surface>>,
     /// Title textures no view has named yet.
     pub(super) pending: HashMap<usize, super::textures::TextureInfo>,
-    /// Textures placed in title memory (no resource object), by address: their key and pool.
-    pub(super) placed: HashMap<u64, (usize, usize)>,
-    queues: HashMap<usize, Rc<B::Queue>>,
-    fences: HashMap<usize, Rc<B::Fence>>,
-    held: Held<Rc<NativeList<B>>>,
+    /// Textures placed in title memory (no resource object), by key: their address and pool.
+    /// Several descriptions at one address are all kept ([`super::textures::ONE_PER_ADDRESS`]).
+    pub(super) placed: HashMap<usize, (u64, usize)>,
+    /// The description placed last at each address.
+    pub(super) placed_at: HashMap<u64, usize>,
+    /// Placed textures another description took the address of, kept in case it comes back.
+    pub(super) parked: super::textures::Parked<B>,
+    queues: HashMap<usize, Arc<B::Queue>>,
+    fences: HashMap<usize, Arc<B::Fence>>,
+    held: Held<Arc<NativeList<B>>>,
     /// Operations held behind work, indexed by the token in a FIFO Signal item.
     actions: HashMap<usize, QueuedAction<B>>,
     next_action: usize,
     /// The highest value each fence was told to reach, and when that changed (diagnostics).
     requested: HashMap<usize, (u64, std::time::Instant)>,
     /// Unique wait tokens retain fence instances independently of title address reuse.
-    waiting: HashMap<usize, Rc<B::Fence>>,
+    waiting: HashMap<usize, Arc<B::Fence>>,
+    /// A fence of our own per queue for [`Title::retire`], and the last value asked of it.
+    retire_fences: HashMap<usize, (Arc<B::Fence>, u64)>,
+    retired: Vec<Retired<B::Fence>>,
+    /// Marks on queues the title released, until the GPU is past them.
+    draining: Vec<(Arc<B::Fence>, u64)>,
+    /// Bottom-of-pipe writes committed and not yet landed (`VICTORY_HELD_BY_ORDER`).
+    ahead: Ahead<B>,
+    /// Makes the host pipeline of a title pipeline object a held dispatch was put off for
+    /// (`list::LaterCompute`): `None` while it is still being made, then the pipeline or `None`
+    /// (refused). The backend's glue sets it; without it a put-off dispatch is never held.
+    pub settle_later: Option<SettleLater<B>>,
     pub stats: Stats,
+    /// `VICTORY_CAPTURE_FRAME`: the frame capture's recorder (none: off).
+    pub(super) capture: super::capture::Slot<B>,
+}
+
+/// [`Title::settle_later`].
+pub type SettleLater<B> = fn(&mut Title<B>, usize) -> Option<Option<Arc<ComputePso<B>>>>;
+
+/// A held dispatch still waiting for its put-off pipeline after this is logged (once). It is not
+/// dropped: some programs accumulate their output over the dispatches of one frame and run once
+/// (the hair's `b22a16a178976e1b`), so a dropped dispatch is wrong for the rest of the run, which
+/// is worse than a long frame. Every put-off pipeline is settled in the end: made, or refused.
+const LATER_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `VICTORY_HELD_BY_ORDER` (default on; `0`: held work waits for the value in memory): a segment
+/// that waits for a memory value which a bottom-of-pipe write the host has already committed will
+/// leave there (a byte fill of a list, `NativeList::write_value`) runs at once, ordered on the GPU
+/// behind that write's command buffer (behind it in its queue on the same queue; an event wait on
+/// the writer's order fence on another), instead of after the value has landed and a pump has
+/// seen it. In the world each frame was a chain of some 12 such waits, each held about half a
+/// second: a command buffer's whole round trip and the next pump per link. What the GPU sees is
+/// what it saw: the segment's commands run after the writer's, as when it waited. What the host
+/// reads on the CPU to encode the segment is the title's own: descriptor records the title
+/// stores, the pool table, root arguments; indirect arguments and counts are read on the GPU. A
+/// wait whose value no committed write gives (a CPU store of the title's, a write not yet
+/// committed, a shader's store, a copy) still waits in memory.
+pub(crate) fn held_by_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_BY_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// What [`held_by_order`] knows: per title queue an order fence of the host's and the last value
+/// asked of it, and by title address the byte a committed write will leave there, its queue and
+/// the order fence value its command buffer signals.
+pub(crate) struct Ahead<B: GraphicsBackend> {
+    fences: HashMap<usize, (Arc<B::Fence>, u64)>,
+    bytes: HashMap<u64, (u8, usize, u64)>,
+}
+
+impl<B: GraphicsBackend> Default for Ahead<B> {
+    fn default() -> Self {
+        Ahead { fences: HashMap::new(), bytes: HashMap::new() }
+    }
+}
+
+impl<B: GraphicsBackend> Ahead<B> {
+    /// The value `wait` will see once every committed write has landed, if a committed write
+    /// gives any of its bytes: then whether it holds.
+    fn holds(&self, wait: &ValueWait, now: Option<u64>) -> bool {
+        let n = u64::from(wait.bytes.min(8));
+        if self.bytes.is_empty() || !(0..n).any(|i| self.bytes.contains_key(&(wait.address + i))) {
+            return false;
+        }
+        let mut v = now.unwrap_or(0).to_le_bytes();
+        let mut all = true;
+        for i in 0..n {
+            match self.bytes.get(&(wait.address + i)) {
+                Some(&(b, ..)) => v[i as usize] = b,
+                None => all = false,
+            }
+        }
+        if now.is_none() && !all {
+            return false;
+        }
+        let value = u64::from_le_bytes(v);
+        wait.holds(&|_, _| Some(value)) == Some(true)
+    }
+
+    /// The order fence values of other queues than `queue` that the writes `ordered` waits for
+    /// are behind.
+    fn after(&self, queue: usize, ordered: &[ValueWait]) -> Vec<(Arc<B::Fence>, u64)> {
+        let mut by: HashMap<usize, u64> = HashMap::new();
+        for w in ordered {
+            for i in 0..u64::from(w.bytes.min(8)) {
+                if let Some(&(_, q, v)) = self.bytes.get(&(w.address + i))
+                    && q != queue
+                {
+                    let e = by.entry(q).or_insert(0);
+                    *e = (*e).max(v);
+                }
+            }
+        }
+        by.into_iter()
+            .filter_map(|(q, v)| self.fences.get(&q).map(|(f, _)| (f.clone(), v)))
+            .collect()
+    }
+
+    /// The byte writes of `lists` in order, up to 8 bytes a fill (a value write); a wider fill or
+    /// a copy over a byte forgets what was known of it (here and from other queues).
+    /// Only writes into the pools (what the host runs: a write elsewhere is dropped).
+    fn writes(&mut self, lists: &[&NativeList<B>], memory: &PoolTable) -> HashMap<u64, u8> {
+        let mut out = HashMap::new();
+        for l in lists {
+            for c in &l.cmds {
+                let (dst, len) = match c {
+                    super::list::Cmd::Fill { dst, len, value }
+                        if *len <= 8 && memory.resolve(*dst, *len as u64).is_some() =>
+                    {
+                        for i in 0..*len as u64 {
+                            out.insert(dst + i, *value);
+                        }
+                        continue;
+                    }
+                    super::list::Cmd::Fill { dst, len, .. } | super::list::Cmd::Copy { dst, len, .. } => (*dst, *len as u64),
+                    super::list::Cmd::CopyTextureToBuffer { dst, len, .. } => (*dst, *len as u64),
+                    _ => continue,
+                };
+                let end = dst.saturating_add(len);
+                out.retain(|a, _| !(dst..end).contains(a));
+                self.bytes.retain(|a, _| !(dst..end).contains(a));
+            }
+        }
+        out
+    }
 }
 
 impl<B: PresentBackend> Title<B> {
     pub fn new(backend: B, memory: Arc<PoolTable>) -> Self {
-        let host = NativeHost::with_memory(backend, memory);
+        let host = Arc::new(NativeHost::with_memory(backend, memory));
         host.collect_written(std::env::var("VICTORY_TEXTURE_BACK").as_deref() == Ok("1"));
         Title {
+            outbox: Arc::new(Outbox::new(host.clone())),
             host,
             pipelines: HashMap::new(),
             console_pipes: HashMap::new(),
+            rect_pipes: HashMap::new(),
+            made: Default::default(),
             thread_pipes: HashMap::new(),
             shaders: Default::default(),
             compile_wait: std::time::Duration::MAX,
@@ -252,40 +509,75 @@ impl<B: PresentBackend> Title<B> {
             textures: Default::default(),
             back: Default::default(),
             unloaded: std::collections::HashSet::new(),
+            sync_serial: 0,
             hot_keys: Vec::new(),
             hot_cursor: 0,
             blank_keys: Vec::new(),
             blank_cursor: 0,
             probe_buf: Vec::new(),
+            probed: HashMap::new(),
             surface: None,
             pending: HashMap::new(),
             placed: HashMap::new(),
+            placed_at: HashMap::new(),
+            parked: Default::default(),
             queues: HashMap::new(),
             fences: HashMap::new(),
             requested: HashMap::new(),
             waiting: HashMap::new(),
+            retire_fences: HashMap::new(),
+            retired: Vec::new(),
+            draining: Vec::new(),
+            ahead: Default::default(),
             held: Held::new(),
             actions: HashMap::new(),
             next_action: 0,
+            settle_later: None,
             stats: Stats::default(),
+            capture: std::cell::RefCell::new(super::capture::Recorder::from_env()),
         }
     }
 
-    fn queue(&mut self, key: usize) -> Result<Rc<B::Queue>, String> {
+    /// Captures a frame as `settings` say, whatever `VICTORY_CAPTURE_FRAME` is (tests).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn capture_with(&mut self, settings: super::capture::Settings) {
+        *self.capture.get_mut() = Some(super::capture::Recorder::new(settings));
+    }
+
+    /// Whether work is ticketed into the outbox now (see [`encode_off_title`]).
+    fn deferring(&self) -> bool {
+        encode_off_title() && !self.host.collecting_written() && self.capture.borrow().is_none()
+    }
+
+    /// What the frame capture reads of the host.
+    fn seen(&self) -> super::capture::Seen<'_, B> {
+        super::capture::Seen {
+            host: &self.host,
+            textures: &self.textures,
+            pipelines: &self.pipelines,
+            console_pipes: &self.console_pipes,
+            thread_pipes: &self.thread_pipes,
+            rect_pipes: &self.rect_pipes,
+            queues: &self.queues,
+            fences: &self.fences,
+        }
+    }
+
+    pub(crate) fn queue(&mut self, key: usize) -> Result<Arc<B::Queue>, String> {
         if let Some(q) = self.queues.get(&key) {
             return Ok(q.clone());
         }
-        let q = Rc::new(self.host.backend.create_queue()?);
+        let q = Arc::new(self.host.backend.create_queue()?);
         self.queues.insert(key, q.clone());
         Ok(q)
     }
 
     /// The backend fence of title fence `key`, made with `initial` the first time.
-    pub fn fence(&mut self, key: usize, initial: u64) -> Result<Rc<B::Fence>, String> {
+    pub fn fence(&mut self, key: usize, initial: u64) -> Result<Arc<B::Fence>, String> {
         if let Some(f) = self.fences.get(&key) {
             return Ok(f.clone());
         }
-        let f = Rc::new(self.host.backend.create_fence(initial)?);
+        let f = Arc::new(self.host.backend.create_fence(initial)?);
         self.fences.insert(key, f.clone());
         Ok(f)
     }
@@ -298,7 +590,14 @@ impl<B: PresentBackend> Title<B> {
 
     /// The title released queue `key`; held work stays held (the title does not do it).
     pub fn forget_queue(&mut self, key: usize) {
-        self.queues.remove(&key);
+        // What it already sent may still run: what is retired until then waits for it too.
+        if let Some(q) = self.queues.remove(&key) {
+            match self.mark(key, q) {
+                Ok(m) => self.draining.push(m),
+                Err(e) => tracing::warn!(error = %e, "a released queue's work is not waited for"),
+            }
+        }
+        self.retire_fences.remove(&key);
     }
 
     /// Every title fence with a backend fence and the value it has completed: what the title's own
@@ -350,10 +649,11 @@ impl<B: PresentBackend> Title<B> {
 
     /// [`Self::submit`] once the textures are in step with title memory ([`Self::sync_dirty`]).
     pub fn submit_synced(&mut self, queue: usize, segments: Vec<(NativeList<B>, Vec<Wait>)>) {
+        super::capture::submitted(&self.capture, queue, segments.len());
         for (list, waits) in segments {
             self.stats.segments += 1;
             let waits: Vec<ValueWait> = waits.into_iter().map(Into::into).collect();
-            self.held.push(queue, Item::Segment(Rc::new(list), waits));
+            self.held.push(queue, Item::Segment(Arc::new(list), waits));
         }
         self.pump();
     }
@@ -381,9 +681,66 @@ impl<B: PresentBackend> Title<B> {
         let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else {
             return;
         };
-        if let Err(e) = self.host.execute(&q, &[], &[], &[(&*f, value)]) {
+        if self.deferring() {
+            self.outbox.push(Piece { queue: q, lists: Vec::new(), waits: Vec::new(), signals: vec![(f, value)] });
+        } else if let Err(e) = super::capture::run(&self.capture, &self.seen(), queue, &q, &[], &[], &[(&*f, value)]) {
             tracing::warn!(error = %e, "a fence signal was not queued");
         }
+    }
+
+    /// Keeps `what` until the GPU is past all work every queue was given so far, held work
+    /// included, then drops it: memory the title gave back that queued work may still read.
+    /// Queues made later cannot read it: they run only lists submitted later, recorded after the
+    /// reset or release that retired it. Queues the title released are covered by the marks
+    /// [`Title::forget_queue`] left on them.
+    pub fn retire(&mut self, what: Box<dyn std::any::Any>) {
+        let backend = &self.host.backend;
+        self.draining.retain(|(f, v)| backend.completed(f) < *v);
+        let mut marks = self.draining.clone();
+        let queues: Vec<(usize, Arc<B::Queue>)> =
+            self.queues.iter().map(|(k, q)| (*k, q.clone())).collect();
+        for (key, q) in queues {
+            match self.mark(key, q) {
+                Ok(m) => marks.push(m),
+                Err(e) => {
+                    // Kept for good rather than freed under the GPU.
+                    tracing::warn!(error = %e, "retired memory kept: no fence");
+                    std::mem::forget(what);
+                    return;
+                }
+            }
+        }
+        self.retired.push((marks, what));
+        self.drop_retired();
+    }
+
+    /// A value our own fence of queue `key` reaches once the GPU is past everything the queue was
+    /// given so far: signalled behind its held work, or after what it already sent.
+    fn mark(&mut self, key: usize, q: Arc<B::Queue>) -> Result<(Arc<B::Fence>, u64), String> {
+        let (f, value) = match self.retire_fences.get(&key) {
+            Some((f, v)) => (f.clone(), v + 1),
+            None => (Arc::new(self.host.backend.create_fence(0)?), 1),
+        };
+        self.retire_fences.insert(key, (f.clone(), value));
+        if self.held.holds_work(key) {
+            let n = self.next_action;
+            self.next_action += 1;
+            self.actions
+                .insert(n, QueuedAction::Signal(q, f.clone(), value));
+            self.held.push(key, Item::Signal(n, 0));
+        } else if self.deferring() {
+            self.outbox.push(Piece { queue: q, lists: Vec::new(), waits: Vec::new(), signals: vec![(f.clone(), value)] });
+        } else {
+            super::capture::run(&self.capture, &self.seen(), key, &q, &[], &[], &[(&*f, value)])?;
+        }
+        Ok((f, value))
+    }
+
+    /// Drops what [`Title::retire`] kept that the GPU is past.
+    pub fn drop_retired(&mut self) {
+        let backend = &self.host.backend;
+        self.retired
+            .retain(|(marks, _)| marks.iter().any(|(f, v)| backend.completed(f) < *v));
     }
 
     /// Queue waits remain on the CPU until completion, including committed producers.
@@ -398,10 +755,44 @@ impl<B: PresentBackend> Title<B> {
         self.pump();
     }
 
+    /// Settles the put-off pipelines of held dispatches that are made by now
+    /// ([`Self::settle_later`]); one still waiting past [`LATER_LIMIT`] is logged once.
+    fn settle_held(&mut self) {
+        let Some(settle) = self.settle_later else { return };
+        let later: Vec<_> = self.held.segments().flat_map(|s| s.unsettled()).collect();
+        for l in later {
+            if l.settled() {
+                continue;
+            }
+            match settle(self, l.key) {
+                Some(made) => l.settle(made),
+                None if l.since.elapsed() >= LATER_LIMIT => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(limit = ?LATER_LIMIT, key = l.key, "a dispatch is still held for its put-off pipeline (first time)");
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+
     /// Runs the heads of held queues that may run, until none can.
     pub fn pump(&mut self) {
         if self.held.is_empty() {
             return;
+        }
+        self.settle_held();
+        let by_order = held_by_order();
+        let outbox = self.outbox.clone();
+        let defer = self.deferring();
+        self.stats.refused += outbox.take_refused();
+        // Writes whose command buffer has finished are in memory now.
+        if !self.ahead.bytes.is_empty() {
+            let (fences, backend) = (&self.ahead.fences, &self.host.backend);
+            self.ahead
+                .bytes
+                .retain(|_, (_, q, v)| fences.get(q).is_none_or(|(f, _)| backend.completed(f) < *v));
         }
         let Title {
             host,
@@ -411,8 +802,28 @@ impl<B: PresentBackend> Title<B> {
             actions,
             stats,
             back,
+            textures,
+            pipelines,
+            console_pipes,
+            thread_pipes,
+            rect_pipes,
+            fences,
+            capture,
+            ahead,
             ..
         } = self;
+        let (host, queues, capture) = (&*host, &*queues, &*capture);
+        let seen = super::capture::Seen {
+            host,
+            textures,
+            pipelines,
+            console_pipes,
+            thread_pipes,
+            rect_pipes,
+            queues,
+            fences,
+        };
+        let ahead_cell = std::cell::RefCell::new(std::mem::take(ahead));
         let memory = host.memory();
         let read = |address: u64, bytes: u8| read_title(&memory, address, bytes);
         let fence = |f: usize| {
@@ -420,31 +831,110 @@ impl<B: PresentBackend> Title<B> {
                 .get(&f)
                 .map_or(0, |fence| host.backend.completed(fence))
         };
-        let mut run = |queue: usize, lists: Vec<Rc<NativeList<B>>>| {
+        let predict = |wait: &ValueWait| by_order && ahead_cell.borrow().holds(wait, read(wait.address, wait.bytes));
+        let mut run = |queue: usize, lists: Vec<Arc<NativeList<B>>>, ordered: Vec<ValueWait>| {
             stats.pieces += 1;
             let Some(q) = queues.get(&queue).cloned() else {
                 return;
             };
             let refs: Vec<&NativeList<B>> = lists.iter().map(|l| &**l).collect();
-            let ours = back.next(host, queue);
-            let signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Err(e) = host.execute(&q, &refs, &[], &signals) {
-                stats.refused += 1;
-                tracing::warn!(error = %e, "a piece of title work was refused");
+            let ours = {
+                let _s = victory_platform::section!("submit.write_back");
+                back.next(host, queue)
+            };
+            let mut signals: Vec<(&B::Fence, u64)> = ours.iter().map(|(f, v)| (&**f, *v)).collect();
+            // Behind the writers of the values it was let go for, on their queues' order fences.
+            let after = ahead_cell.borrow().after(queue, &ordered);
+            for _ in &after {
+                victory_platform::section_span!("held.order.cross_queue", 0);
             }
+            if !ordered.is_empty() && after.is_empty() {
+                victory_platform::section_span!("held.order.same_queue", 0);
+            }
+            let waits: Vec<(&B::Fence, u64)> = after.iter().map(|(f, v)| (&**f, *v)).collect();
+            // This piece's own value writes: known to later waits once it is committed.
+            let mut own = None;
+            let writes = if by_order { ahead_cell.borrow_mut().writes(&refs, &memory) } else { HashMap::new() };
+            if !writes.is_empty() {
+                let mut a = ahead_cell.borrow_mut();
+                if !a.fences.contains_key(&queue)
+                    && let Ok(f) = host.backend.create_fence(0)
+                {
+                    a.fences.insert(queue, (Arc::new(f), 0));
+                }
+                if let Some((f, v)) = a.fences.get_mut(&queue) {
+                    *v += 1;
+                    own = Some((f.clone(), *v));
+                }
+            }
+            if let Some((f, v)) = &own {
+                signals.push((&**f, *v));
+            }
+            if defer {
+                // Ticketed: prepared, encoded and committed after `TITLE` is let go.
+                let own_arcs = own.as_ref().map(|(f, v)| (f.clone(), *v));
+                drop((refs, waits, signals));
+                outbox.push(Piece {
+                    queue: q,
+                    lists,
+                    waits: after,
+                    signals: own_arcs.into_iter().collect(),
+                });
+                if let Some((_, v)) = own {
+                    let mut a = ahead_cell.borrow_mut();
+                    for (at, b) in writes {
+                        a.bytes.insert(at, (b, queue, v));
+                    }
+                }
+                let _s = victory_platform::section!("submit.write_back");
+                back.submitted(host, ours);
+                return;
+            }
+            match super::capture::run(capture, &seen, queue, &q, &refs, &waits, &signals) {
+                Ok(()) => {
+                    if let Some((_, v)) = own {
+                        let mut a = ahead_cell.borrow_mut();
+                        for (at, b) in writes {
+                            a.bytes.insert(at, (b, queue, v));
+                        }
+                    }
+                }
+                Err(e) => {
+                    stats.refused += 1;
+                    tracing::warn!(error = %e, "a piece of title work was refused");
+                }
+            }
+            let _s = victory_platform::section!("submit.write_back");
             back.submitted(host, ours);
         };
         let mut signal = |n: usize, _: u64| {
             match actions.get(&n) {
+                Some(QueuedAction::Signal(q, f, value)) if defer => {
+                    outbox.push(Piece { queue: q.clone(), lists: Vec::new(), waits: Vec::new(), signals: vec![(f.clone(), *value)] });
+                }
                 Some(QueuedAction::Signal(q, f, value)) => {
-                    if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
+                    let key = queues.iter().find(|(_, k)| Arc::ptr_eq(k, q)).map_or(0, |(k, _)| *k);
+                    if let Err(e) = super::capture::run(capture, &seen, key, q, &[], &[], &[(&**f, *value)]) {
                         tracing::warn!(error = %e, "a held fence signal was not queued");
                     }
                 }
+                Some(QueuedAction::Mark(key)) => super::capture::boundary(capture, &seen, *key),
                 Some(QueuedAction::Present(queue, surface, texture)) => {
+                    // After the work ticketed before it is on the GPU's queue.
+                    outbox.flush();
+                    // The host's loading indicator over the drawable, while the title has
+                    // drawn no content (`crate::loading`).
+                    host.backend.set_loading(surface, crate::loading::frame());
+                    // The statistics overlay's text, when it changed (`crate::stats`).
+                    if let Some(hud) = crate::stats::hud_update() {
+                        host.backend.set_hud(surface, hud);
+                    }
                     match host.backend.try_present(queue, surface, texture) {
                         Ok(false) => return false,
-                        Ok(true) => {}
+                        Ok(true) => {
+                            crate::stats::presented();
+                            super::capture::presented(capture, &seen, texture);
+                        }
                         Err(e) => tracing::warn!(error = %e, "a held present was not queued"),
                     }
                 }
@@ -453,16 +943,32 @@ impl<B: PresentBackend> Title<B> {
             actions.remove(&n);
             true
         };
+        let runnable = |s: &Arc<NativeList<B>>| s.settled();
         let done = held.pump(&mut World {
             read: &read,
             fence: &fence,
+            ahead: &predict,
+            runnable: &runnable,
             run: &mut run,
             signal: &mut signal,
         });
-        stats.waited += done.waited.len() as u64;
+        stats.waited += (done.waited.len() + done.by_order.len()) as u64;
+        stats.ordered += done.by_order.len() as u64;
+        // `VICTORY_PROFILE_CALLS=1`: how long held work waited before this pump let it run, for a
+        // memory value (`Wait32BitValueX`) and for a fence (`ID3D12CommandQueue::Wait`).
+        for (_, d) in &done.waited {
+            victory_platform::section_duration!("held.value_wait", *d);
+        }
+        for d in &done.fence_waited {
+            victory_platform::section_duration!("held.fence_wait", *d);
+        }
+        for d in &done.by_order {
+            victory_platform::section_duration!("held.by_order", *d);
+        }
         for token in done.retired_waits {
             waiting.remove(&token);
         }
+        *ahead = ahead_cell.into_inner();
     }
 
     /// The backend queue of each title queue made so far.
@@ -512,7 +1018,7 @@ impl<B: PresentBackend> Title<B> {
     /// Gives the host the app's drawable layer (`CAMetalLayer` on Metal, by address): frames the
     /// title presents are shown there from now on.
     pub fn set_surface(&mut self, layer: *mut std::ffi::c_void) -> Result<(), String> {
-        self.surface = Some(Rc::new(self.host.backend.create_surface(layer)?));
+        self.surface = Some(Arc::new(self.host.backend.create_surface(layer)?));
         Ok(())
     }
 
@@ -521,6 +1027,15 @@ impl<B: PresentBackend> Title<B> {
     /// `Ok(false)` when there is no surface or the title has no such texture.
     pub fn present(&mut self, queue: usize, key: usize) -> Result<bool, String> {
         self.pump();
+        // The frame capture's boundary goes before the present (with or without a surface).
+        if super::capture::wants_marks(&self.capture) {
+            self.ensure_queue(queue)?;
+            let n = self.next_action;
+            self.next_action += 1;
+            self.actions.insert(n, QueuedAction::Mark(key));
+            self.held.push(queue, Item::Signal(n, 0));
+            self.pump();
+        }
         if self.surface.is_none() {
             return Ok(false);
         }
@@ -601,7 +1116,7 @@ mod scheduling_tests {
         let mut title = Title::new(metal, Arc::new(PoolTable::default()));
         title.ensure_queue(1).unwrap();
         let old = title.fence(10, 0).unwrap();
-        let weak = Rc::downgrade(&old);
+        let weak = Arc::downgrade(&old);
         title.wait_queue(1, 10, 0, 5);
         title.forget_fence(10);
         drop(old);

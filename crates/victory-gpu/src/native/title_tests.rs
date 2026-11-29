@@ -260,6 +260,68 @@ fn a_wait_on_a_memory_value_cuts_the_list_and_holds_the_rest() {
     assert!(stats.waited >= 1 && stats.pieces >= 3, "{stats:?}");
 }
 
+/// A wait for a memory value that a list already submitted on another queue writes at its end is
+/// let go at once (`VICTORY_HELD_BY_ORDER`), ordered on the GPU behind that list: the waiting part
+/// still sees what the writer's earlier commands wrote, and runs after them.
+#[test]
+fn a_wait_for_a_value_a_committed_list_writes_runs_behind_it() {
+    if !available() {
+        return;
+    }
+    let pool = pool(9012, 4);
+    let (src, a, b, flag) = (0, 8192, 16384, 24576);
+    pool.write(src, &(0..N as u32).collect::<Vec<_>>());
+    pool.write(a, &[0u32; N]);
+    pool.write(b, &[0u32; N]);
+    pool.write(flag, &[0u32; 4]);
+    let pso = pipeline();
+    let (q1, q2) = (Queue::new(), Queue::new());
+    let (f1, f2) = (Fence::new(0), Fence::new(0));
+    let before = glue::stats().unwrap().ordered;
+    // The writer's queue is held on the GPU until `gate` is signalled, so its write cannot have
+    // landed when the waiting list is submitted.
+    let gate = glue::with_title(|t| {
+        use victory_backend::backend::ComputeBackend;
+        let q = t.queue(q2.0 as usize).unwrap();
+        let gate = std::sync::Arc::new(t.host.backend.create_fence(0).unwrap());
+        t.host.execute(&q, &[], &[(&*gate, 1)], &[]).unwrap();
+        gate
+    })
+    .unwrap();
+
+    // The writer first: `a = src * 4`, then the value.
+    let writer = List::new(pso);
+    affine(&writer, 4, 0, pool.va(src), pool.va(a));
+    writer.write32(pool.va(flag), 1);
+    writer.close();
+    q2.execute(&[&writer]);
+    q2.signal(&f2, 1);
+    // Then a list that waits for the value and reads what the writer wrote: `b = a * 3`.
+    let waiting = List::new(pso);
+    waiting.wait_for(pool.va(flag), EQUAL, 1);
+    affine(&waiting, 3, 0, pool.va(a), pool.va(b));
+    waiting.close();
+    q1.execute(&[&waiting]);
+    q1.signal(&f1, 1);
+    // Both submissions handed to the host (`VICTORY_SUBMIT_THREAD` queues them).
+    glue::drain();
+    // Let go at once, not held: behind the writer on the GPU, which has not run.
+    assert_eq!(glue::with_title(|t| t.holds()), Some(false), "nothing held on the CPU");
+    assert_eq!(pool.read::<u32>(flag, 1), [0], "the writer has not run");
+    assert_eq!(pool.read::<u32>(b, N)[7], 0, "nor the waiting part");
+    glue::with_title(|t| {
+        use victory_backend::backend::ComputeBackend;
+        t.host.backend.signal(&gate, 1);
+    });
+
+    assert_eq!(f1.wait(1), S_OK);
+    assert_eq!(f2.wait(1), S_OK);
+    let out: Vec<u32> = pool.read(b, N);
+    assert!(out.iter().enumerate().all(|(i, v)| *v == i as u32 * 12), "{:?}", &out[..4]);
+    let stats = glue::stats().unwrap();
+    assert!(stats.ordered > before, "let go by order: {stats:?}");
+}
+
 /// A queue's Wait on a fence the CPU signals later: the GPU holds the queue's later work (an
 /// `MTLSharedEvent` wait), and the CPU's Signal lets it go.
 #[test]
@@ -455,4 +517,160 @@ fn a_refused_pipeline_drops_its_work_and_nothing_else() {
         stats.refused.iter().any(|(why, n)| why.contains("translation") && *n >= 1),
         "{stats:?}"
     );
+}
+
+/// `SetPipelineState`, root constants and a root table into the heap the slot already names take
+/// only the list's lock, not `TITLE` (`VICTORY_UNLOCKED_ROOT_ARGS`): they finish while another
+/// thread holds `TITLE`, and give the heap and index the locked path gives, with no `Arc` of the
+/// heap cloned or dropped. A table of another heap takes the locked path.
+#[test]
+fn root_arguments_of_a_list_are_set_without_the_title_lock() {
+    use crate::native::list::Root;
+    use std::sync::Arc;
+    if !available() {
+        return;
+    }
+    let list = crate::list::test_list(false, std::ptr::null());
+    let heap = crate::descriptor::test_heap(false, 8);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x50)(heap);
+    let other = crate::descriptor::test_heap(false, 8);
+    let other_start = slot::<extern "system" fn(This) -> u64>(other, 0x50)(other);
+    let table = |list: This| {
+        glue::with_list(list, |_, l| match l.list.compute_args().get(1) {
+            Some(Some(Root::Table(h, at))) => Some((Arc::as_ptr(h) as usize, *at, Arc::strong_count(h))),
+            _ => None,
+        })
+        .flatten()
+        .expect("a table in slot 1")
+    };
+    // Set under the lock: the heap is made now.
+    glue::root_table(list, true, 1, start + 32);
+    let (first, at, count) = table(list);
+    assert_eq!(at, 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = list as usize;
+    glue::with_title(|_| {
+        std::thread::spawn(move || {
+            let list = at as This;
+            glue::set_pipeline(list, 0x1234 as This);
+            glue::root_constants(list, true, 0, 1, &[7, 8]);
+            glue::root_table(list, true, 1, start + 5 * 32);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a root argument waited for TITLE"
+        );
+    })
+    .expect("Metal title");
+    assert_eq!(table(list), (first, 5, count));
+    let locked = glue::with_title(|t| t.host.heap_at(start + 5 * 32).map(|(h, i)| (Arc::as_ptr(&h) as usize, i)));
+    assert_eq!(locked.flatten(), Some((first, 5)));
+    let (pipeline, words) = glue::with_list(list, |_, l| {
+        let words = match l.list.compute_args().first() {
+            Some(Some(Root::Constants(c))) => c.clone(),
+            _ => Vec::new(),
+        };
+        (l.pipeline, words)
+    })
+    .unwrap();
+    assert_eq!((pipeline, words), (0x1234, vec![0, 7, 8]));
+    // Another heap: under the lock, which makes it.
+    glue::root_table(list, true, 1, other_start + 2 * 32);
+    let (second, at, _) = table(list);
+    assert_ne!(second, first);
+    assert_eq!(at, 2);
+}
+
+/// A view the title writes is queued without waiting for `TITLE` (`VICTORY_DEFER_MIRRORS`), and
+/// the next holder of the lock mirrors it before anything else: the host's entry is there for the
+/// first call that can read it.
+#[test]
+fn a_view_written_while_the_lock_is_held_is_mirrored_by_its_next_holder() {
+    if !available() {
+        return;
+    }
+    let list = crate::list::test_list(false, std::ptr::null());
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x50)(heap);
+    // Makes the host heap.
+    glue::root_table(list, true, 0, start);
+    let mirrored = || {
+        glue::with_title(|t| {
+            t.host
+                .heap_at(start + 2 * 32)
+                .is_some_and(|(h, i)| h.mirrored.contains_key(i))
+        })
+        .expect("Metal title")
+    };
+    assert!(!mirrored());
+    let (tx, rx) = std::sync::mpsc::channel();
+    glue::with_title(|_| {
+        std::thread::spawn(move || {
+            // A raw buffer view of address 0: the null view.
+            let mut d = [0u32; 16];
+            (d[1], d[6], d[8]) = (1, 64, 1);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &d, start + 2 * 32);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a view written waited for TITLE"
+        );
+    })
+    .expect("Metal title");
+    assert!(mirrored());
+}
+
+/// `Reset` finishes while another thread holds `TITLE` (`VICTORY_DEFER_LIST_RESETS`): the old
+/// recording is queued, keeping its `Arc`s, and the next holder of the lock drops it. The list is
+/// empty for its next call either way.
+#[test]
+fn a_reset_while_the_lock_is_held_drops_the_recording_under_its_next_holder() {
+    use std::sync::Arc;
+    if !available() {
+        return;
+    }
+    let list = crate::list::test_list(false, std::ptr::null());
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x50)(heap);
+    glue::root_table(list, true, 0, start);
+    // Counts of the host heap's `Arc` (less the one `heap_at` gives), read under the lock.
+    let count = |t: &mut glue::MetalTitle| t.host.heap_at(start).map(|(h, _)| Arc::strong_count(&h) - 1);
+    let before = glue::with_title(count).flatten().expect("a host heap");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = list as usize;
+    let queued = glue::with_title(|t| {
+        std::thread::spawn(move || {
+            glue::reset_list(at as This);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "a reset waited for TITLE");
+        count(t)
+    })
+    .flatten();
+    // Still held by the queued recording, not dropped without the lock.
+    assert_eq!(queued, Some(before));
+    assert_eq!(glue::with_title(count).flatten(), Some(before - 1));
+    let empty = glue::with_list(list, |_, l| l.list.is_empty() && l.list.compute_args().is_empty());
+    assert_eq!(empty, Some(true));
+}
+
+/// A descriptor heap's own memory is read without a system call while the heap lives
+/// (`VICTORY_PLAIN_RECORD_READS`), and not after its release.
+#[test]
+fn a_heaps_own_records_are_read_plainly_until_it_is_released() {
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x50)(heap);
+    // SAFETY: the heap's first descriptor slot, ours.
+    unsafe { (start as *mut [u8; 4]).write([1, 2, 3, 4]) };
+    let mut out = [0u8; 4];
+    assert!(crate::descriptor::read_owned(start, &mut out));
+    assert_eq!(out, [1, 2, 3, 4]);
+    // Past the end of the heap's memory: not read.
+    assert!(!crate::descriptor::read_owned(start + 4 * 32 - 2, &mut out));
+    slot::<extern "system" fn(This) -> u32>(heap, 0x10)(heap);
+    assert!(!crate::descriptor::read_owned(start, &mut out));
 }
