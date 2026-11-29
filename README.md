@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/images/banner.png" alt="Native VIctory for macOS banner" width="100%"></p>
+
 <h1 align="center">Native VIctory for macOS</h1>
 
 <p align="center">
