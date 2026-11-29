@@ -16,6 +16,9 @@ victory-formats.workspace = true
 victory-backend.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
+# The GFX10 reference interpreter: the replay's `--oracle` and the GPU tests of hand-assembled
+# programs (`VICTORY_ORACLE`).
+victory-gfx10-interp = { path = "../victory-gfx10-interp" }
 
 [dev-dependencies]
 tempfile.workspace = true
