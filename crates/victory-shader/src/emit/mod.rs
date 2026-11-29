@@ -285,6 +285,29 @@ pub fn last_form() -> &'static str {
     FORM.with(|c| c.get()).unwrap_or("plain")
 }
 
+/// Where the 16-bit halves of a pixel shader's packed parameters come from, by the translator's
+/// own mapping (`lower::packed_half`): for each row of the input signature that has 16-bit
+/// elements and starts a parameter, the (row, channel) of the signature element each of the
+/// parameter's eight halves (dword c: halves 2c, 2c + 1) reads; none for padding. For the
+/// pixel judge's harness.
+pub fn packed_input_halves(container: &[u8]) -> Vec<(u8, [Option<(u8, u8)>; 8])> {
+    let Ok(c) = Container::parse(container) else { return Vec::new() };
+    let Some(part) = c.part(FourCC::ISG1) else { return Vec::new() };
+    let Ok(elements) = signature(part.data) else { return Vec::new() };
+    let mut rows: Vec<u8> = elements
+        .iter()
+        .filter(|e| e.half && e.kind == 0)
+        .filter_map(|e| u8::try_from(e.row?).ok())
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows.into_iter()
+        .filter_map(|a| {
+            let halves: [Option<(u8, u8)>; 8] = std::array::from_fn(|h| lower::packed_half(&elements, a, h as u8));
+            halves.iter().any(Option::is_some).then_some((a, halves))
+        })
+        .collect()
+}
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,

@@ -92,12 +92,18 @@ pub struct StreamElement<'a> {
 /// loaded by the fetch shader) and `SV_Position` (`exp pos0`) then `params` (rows in order). For
 /// tests and tools.
 pub fn stream_vertex_container(code: &[u8], inputs: &[StreamElement], params: &[StreamElement]) -> Vec<u8> {
+    stream_vertex_container_typed(code, inputs, params, &[])
+}
+
+/// [`stream_vertex_container`] with the DXIL component type of each parameter (9 float, 5 uint, 4
+/// int; float where `comps` is short), for a pixel shader that reads integer inputs.
+pub fn stream_vertex_container_typed(code: &[u8], inputs: &[StreamElement], params: &[StreamElement], comps: &[u8]) -> Vec<u8> {
     use crate::native::{Usage, VsInput, VsOutput};
-    let element = |name: &str, index: u32, kind: u8, row: usize, channels: u8| SigElement {
+    let element = |name: &str, index: u32, kind: u8, row: usize, channels: u8, comp: u8| SigElement {
         name: name.into(),
         index,
         kind,
-        comp: 9,
+        comp,
         interp: 0,
         row: Some(row as u32),
         col: 0,
@@ -105,9 +111,9 @@ pub fn stream_vertex_container(code: &[u8], inputs: &[StreamElement], params: &[
         usage: (1 << channels) - 1,
         half: false,
     };
-    let ins: Vec<SigElement> = inputs.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row, e.channels)).collect();
-    let mut outs = vec![element("SV_Position", 0, 3, 0, 4)];
-    outs.extend(params.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row + 1, e.channels)));
+    let ins: Vec<SigElement> = inputs.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row, e.channels, 9)).collect();
+    let mut outs = vec![element("SV_Position", 0, 3, 0, 4, 9)];
+    outs.extend(params.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row + 1, e.channels, comps.get(row).copied().unwrap_or(9))));
     let vs_inputs: Vec<VsInput> = inputs
         .iter()
         .enumerate()

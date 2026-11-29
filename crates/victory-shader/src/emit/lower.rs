@@ -672,7 +672,7 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 /// padding. The console fills its parameters with the 16-bit elements taken
 /// by first channel, then row: each takes whole dwords of the first
 /// parameter with room for it (four dwords each), its channels in order.
-fn packed_half(elements: &[SigElement], a: u8, h: u8) -> Option<(u8, u8)> {
+pub(super) fn packed_half(elements: &[SigElement], a: u8, h: u8) -> Option<(u8, u8)> {
     let mut halves: Vec<&SigElement> = elements
         .iter()
         .filter(|e| e.half && e.kind == 0 && e.row.is_some())
