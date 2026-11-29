@@ -58,7 +58,7 @@ pub fn types(name: &str) -> ([Ty; 3], Ty) {
         "v_frexp_exp_i32_f32" | "v_frexp_mant_f32" => ([F32; 3], B32),
         "v_frexp_exp_i32_f64" => ([F64; 3], B32),
         "v_frexp_exp_i16_f16" => ([F16; 3], B16),
-        "v_mul_legacy_f32" | "v_mac_legacy_f32" | "v_fmac_legacy_f32" | "v_fma_legacy_f32" | "v_mad_legacy_f32" => {
+        "v_mul_legacy_f32" | "v_fmac_legacy_f32" | "v_fma_legacy_f32" => {
             ([F32; 3], F32)
         }
         "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" | "v_lerp_u8" => ([B32; 3], B32),
@@ -160,11 +160,9 @@ fn lane_op(name: &str, m: Mode, s: [u64; 3], lane: usize, carry_in: bool, clamp:
             let p = wr(m, f(a) * f(b));
             r(w(fl(p) + f(c)))
         }
-        "v_mad_legacy_f32" | "v_mac_legacy_f32" => {
-            let (x, y) = (float::ftz(m, a), float::ftz(m, b));
-            let p = if x & 0x7FFF_FFFF == 0 || y & 0x7FFF_FFFF == 0 { 0 } else { wr(m, fl(x) * fl(y)) };
-            r(w(fl(p) + f(c)))
-        }
+        // RDNA2's legacy multiply-add is fused: opcodes 0x140 and VOP2 6 are `V_FMA_LEGACY_F32` and
+        // `V_FMAC_LEGACY_F32` there ([ISA] RDNA2 XML; GFX10.1's unfused `v_mad_legacy_f32` and
+        // `v_mac_legacy_f32` are not in it). The zero-factor rule: a zero factor gives +0 + c.
         "v_fma_legacy_f32" | "v_fmac_legacy_f32" => {
             let (x, y) = (float::ftz(m, a), float::ftz(m, b));
             if x & 0x7FFF_FFFF == 0 || y & 0x7FFF_FFFF == 0 { r(w(0.0 + f(c))) } else { r(w(fl(x).mul_add(fl(y), f(c)))) }
@@ -789,7 +787,7 @@ pub fn valu(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
             t |= tk;
         }
         // VOP2 forms that take their third source from the destination.
-        if matches!(name, "v_mac_f32" | "v_fmac_f32" | "v_mac_legacy_f32" | "v_fmac_legacy_f32" | "v_fmac_f16" | "v_mac_f16")
+        if matches!(name, "v_mac_f32" | "v_fmac_f32" | "v_fmac_legacy_f32" | "v_fmac_f16" | "v_mac_f16")
             && nsrc == 2
         {
             if let Some(Operand::Vector { reg, .. }) = v.dst {

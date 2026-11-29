@@ -766,3 +766,15 @@ fn a_whole_wave_section_in_a_uniform_loop_leaves_exec_at_its_head() {
         assert!(e.is_some_and(|e| e.contains("lane-mask join of an untracked mask")), "{lanes} {host32}");
     }
 }
+
+/// RDNA2's legacy multiply-adds (`v_fma_legacy_f32`, VOP3 0x140, and `v_fmac_legacy_f32`, VOP2 6;
+/// `llvm-mc -mcpu=gfx1030`) lower, fused (see the interpreter's `the_legacy_multiply_add_is_fused`).
+#[test]
+fn the_legacy_multiply_adds_lower() {
+    for (name, body) in [
+        ("v_fma_legacy_f32", &[0xD540_0001u32, 0x0416_0501][..]),
+        ("v_fmac_legacy_f32", &[0x0C0A_0501][..]),
+    ] {
+        lowered(body, 64, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+}

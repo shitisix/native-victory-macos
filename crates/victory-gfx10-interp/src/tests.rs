@@ -17,14 +17,14 @@ fn run_wave(code: &[u32], threads: u32) -> crate::wave::Wave {
         threads: [threads, 1, 1],
         groups: [1, 1, 1],
         thread_limit: None,
-        vgprs: 8,
+        vgprs: 16,
         mode: Mode::CONSOLE,
         lds_bytes: None,
     };
     // The test reads SGPRs: run a copy of the group loop by hand.
     let mut mem = FlatMemory::new();
     let _ = run(&d, &mut mem, &mut NoImages, Schedule::Lockstep, Limits::default(), false).unwrap();
-    let mut w = crate::wave::Wave::new(64, 8, Mode::CONSOLE, 0);
+    let mut w = crate::wave::Wave::new(64, 16, Mode::CONSOLE, 0);
     let exec = if threads >= 64 { u64::MAX } else { (1u64 << threads) - 1 };
     w.set_mask_at(crate::wave::EXEC, exec);
     for l in 0..64 {
@@ -107,4 +107,32 @@ const ATOMIC_OUT_OF_RANGE: &[u8] = &[
 fn an_out_of_range_buffer_atomic_with_glc_returns_zero() {
     let w = run_wave(&words(ATOMIC_OUT_OF_RANGE), 64);
     assert_eq!(w.s[9], 0);
+}
+
+/// RDNA2's legacy multiply-add is fused. Its opcodes (VOP3 0x140, VOP2 6) are `V_FMA_LEGACY_F32`
+/// and `V_FMAC_LEGACY_F32` in AMD's RDNA2 ISA XML (and in `llvm-mc -mcpu=gfx1030`); the unfused
+/// `v_mad_legacy_f32` and `v_mac_legacy_f32` are GFX10.1's names for them. Assembled with
+/// `llvm-mc -arch=amdgcn -mcpu=gfx1030 -mattr=+wavefrontsize64`:
+///   v1 = 1 + 2^-23, v2 = 1 - 2^-23, v3 = -1; v4 = fma_legacy(v1, v2, v3); v5 = -1;
+///   v_fmac_legacy_f32 v5, v1, v2; v7 = 0, v8 = +inf, v9 = 1, v11 = -0;
+///   v10 = fma_legacy(v7, v8, v9); v12 = fma_legacy(v7, v9, v11); v13 = mul_legacy(v7, v8).
+const LEGACY_FMA: &[u8] = &[
+    0xff, 0x02, 0x02, 0x7e, 0x01, 0x00, 0x80, 0x3f, 0xff, 0x02, 0x04, 0x7e, 0xfe, 0xff, 0x7f, 0x3f, 0xf3, 0x02, 0x06,
+    0x7e, 0x04, 0x00, 0x40, 0xd5, 0x01, 0x05, 0x0e, 0x04, 0xf3, 0x02, 0x0a, 0x7e, 0x01, 0x05, 0x0a, 0x0c, 0x80, 0x02,
+    0x0e, 0x7e, 0xff, 0x02, 0x10, 0x7e, 0x00, 0x00, 0x80, 0x7f, 0xf2, 0x02, 0x12, 0x7e, 0x0a, 0x00, 0x40, 0xd5, 0x07,
+    0x11, 0x26, 0x04, 0xff, 0x02, 0x16, 0x7e, 0x00, 0x00, 0x00, 0x80, 0x0c, 0x00, 0x40, 0xd5, 0x07, 0x13, 0x2e, 0x04,
+    0x07, 0x11, 0x1a, 0x0e, 0x00, 0x00, 0x81, 0xbf,
+];
+
+#[test]
+fn the_legacy_multiply_add_is_fused() {
+    let w = run_wave(&words(LEGACY_FMA), 64);
+    // (1 + 2^-23)(1 - 2^-23) - 1 = -2^-46 exactly: one rounding keeps it, a rounded product
+    // (1.0) would give 0.
+    assert_eq!(w.v[4][0], 0xa880_0000, "v_fma_legacy_f32");
+    assert_eq!(w.v[5][0], 0xa880_0000, "v_fmac_legacy_f32");
+    // A zero factor gives a +0 product against infinity, and `+0 + c` with a -0 addend is +0.
+    assert_eq!(w.v[10][0], 0x3f80_0000);
+    assert_eq!(w.v[12][0], 0);
+    assert_eq!(w.v[13][0], 0);
 }
