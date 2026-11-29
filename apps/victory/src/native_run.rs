@@ -63,7 +63,7 @@ impl ImportResolver for Recording<'_> {
 /// DLLs our runtime serves are never taken from the title's folder; any
 /// other the title ships is (the host has no C++ runtime to offer).
 fn title_dll(dll: &str) -> bool {
-    !victory_hle::registry().iter().any(|m| m.serves(dll))
+    !victory_hle::registry().iter().any(|m| m.serves(dll)) && crate::native_arch::has_unit(dll)
 }
 
 /// The title DLLs that stubbed imports come from but that were never
@@ -91,9 +91,8 @@ fn bind(
     list: bool,
 ) -> Result<BindReport> {
     let recording = Recording::new(resolver);
-    let report = native::bind_imports(image, &recording, policy)
+    let report = crate::native_arch::bind(image, &recording, policy)
         .with_context(|| format!("binding {name}"))?;
-    image.finalize()?;
     println!(
         "bound          {name}: {} hle, {} host, {} title, {} stubbed",
         report.hle,
@@ -201,6 +200,7 @@ fn load_late(
         let resolver = WithTitleDlls { inner: hle };
         for d in &new {
             note(d);
+            crate::native_arch::attach(&d.name, &d.image)?;
             if d.image.tls().is_some() {
                 tracing::info!(dll = d.name, "populated static TLS for late-loaded DLL");
             }
@@ -214,6 +214,74 @@ fn load_late(
         }
         Ok(new.last().map(|d| d.image.base()))
     })
+}
+
+/// `VICTORY_OUTPUT`, `VICTORY_RENDER_SCALE` and `VICTORY_UPSCALER` (docs/native-host.md, "Title
+/// patches at load"): one line each when set, saying what was patched or why not.
+// The arm64 host does not patch the image (`native_arch::code_patches`).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn apply_resolution(base: usize, known: Option<&victory_game::KnownBuild>) {
+    use victory_game::resolution::{self, Asked};
+    let env = |name: &str| std::env::var(name).ok();
+    let sites = known.and_then(|b| b.resolution);
+    // Writes one switch's patches, all or none; `None` when written, else why not.
+    let write = |patches: &[(u32, &[u8], Vec<u8>)]| -> Option<String> {
+        let parts: Vec<(u32, &[u8], &[u8])> = patches.iter().map(|(r, o, c)| (*r, *o, c.as_slice())).collect();
+        // SAFETY: RVAs of the image just mapped; no title code has run.
+        match unsafe { native::patch::patch_all(base, &parts) } {
+            Ok(()) => None,
+            Err(rva) => Some(format!("unexpected bytes at +{rva:#x}, nothing patched")),
+        }
+    };
+    let at = |patches: &[(u32, &[u8], Vec<u8>)]| {
+        patches.iter().map(|(r, _, _)| format!("+{r:#x}")).collect::<Vec<_>>().join(", ")
+    };
+    let output = resolution::parse_output(env("VICTORY_OUTPUT").as_deref());
+    let scale = resolution::parse_render_scale(env("VICTORY_RENDER_SCALE").as_deref());
+    let upscaler = resolution::parse_upscaler(env("VICTORY_UPSCALER").as_deref());
+    let spec = |name: &str| env(name).unwrap_or_default();
+    match (output, sites) {
+        (Asked::Nothing, _) => {}
+        (Asked::Refused(why), _) => {
+            println!("output size    left as the title's: VICTORY_OUTPUT={} refused, {why}", spec("VICTORY_OUTPUT"));
+        }
+        (Asked::Value(_), None) => println!("output size    left as the title's: unknown build"),
+        (Asked::Value((w, h)), Some(s)) => {
+            let p = s.output_patches(w, h);
+            match write(&p) {
+                None => println!("output size    {w}x{h} at {}", at(&p)),
+                Some(why) => println!("output size    left as the title's: {why}"),
+            }
+        }
+    }
+    match (scale, sites) {
+        (Asked::Nothing, _) => {}
+        (Asked::Refused(why), _) => {
+            println!("render scale   left at 2/3: VICTORY_RENDER_SCALE={} refused, {why}", spec("VICTORY_RENDER_SCALE"));
+        }
+        (Asked::Value(_), None) => println!("render scale   left at 2/3: unknown build"),
+        (Asked::Value(v), Some(s)) => {
+            let p = [(s.own_scale.rva, s.own_scale.original, s.own_scale_code(v))];
+            match write(&p) {
+                None => println!("render scale   {v} at {} (the title's own upscaler only)", at(&p)),
+                Some(why) => println!("render scale   left at 2/3: {why}"),
+            }
+        }
+    }
+    match (upscaler, sites) {
+        (Asked::Nothing, _) => {}
+        (Asked::Refused(why), _) => {
+            println!("upscaler       left to the title: VICTORY_UPSCALER={} refused, {why}", spec("VICTORY_UPSCALER"));
+        }
+        (Asked::Value(_), None) => println!("upscaler       left to the title: unknown build"),
+        (Asked::Value(k), Some(s)) => {
+            let p = [(s.picker.rva, s.picker.original, s.picker_code(k))];
+            match write(&p) {
+                None => println!("upscaler       {k} at {}", at(&p)),
+                Some(why) => println!("upscaler       left to the title: {why}"),
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -231,12 +299,45 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let bytes = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let hash = blake3::hash(&bytes).to_hex().to_string();
-    match victory_game::identify(&hash) {
+    let known = victory_game::identify(&hash);
+    match known {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
+    crate::native_arch::start()?;
     let image = NativeImage::map(&bytes, None)?;
     drop(bytes);
+    // The first image attached is the main one.
+    crate::native_arch::attach(&exe.file_name().unwrap_or_default().to_string_lossy(), &image)?;
+    // Byte patches of the title's code: on the Rosetta host they change the mapped image; lifted code never
+    // executes the image, so the arm64 host does what it can in the runtime instead (`native_arch::code_patches`).
+    #[cfg(target_arch = "x86_64")]
+    {
+        // The title's hang watchdog off (`VICTORY_NO_HANG_WATCHDOG=1`), before any of its code runs.
+        if std::env::var_os("VICTORY_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {
+            match known.map(|b| b.hang_watchdog).filter(|p| !p.is_empty()) {
+                Some(patches) => {
+                    for p in patches {
+                        // SAFETY: an RVA of the image just mapped; no title code has run.
+                        let done = unsafe {
+                            native::patch::patch_code(image.base() as usize, p.rva, p.original, p.replacement)
+                        };
+                        if done {
+                            println!("hang watchdog  off at +{:#x}", p.rva);
+                        } else {
+                            println!("hang watchdog  left on: unexpected bytes at +{:#x}", p.rva);
+                        }
+                    }
+                }
+                None => println!("hang watchdog  left on: unknown build"),
+            }
+        }
+        // The title's output size, its own upscaler's render scale and the upscaler it picks, each only
+        // when its switch is set, before any of its code runs.
+        apply_resolution(image.base() as usize, known);
+    }
+    #[cfg(target_arch = "aarch64")]
+    crate::native_arch::code_patches(&image, known);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
@@ -266,6 +367,7 @@ pub fn run(
     let dlls = dll::map_title_dlls(image.info(), title_dir, &title_dll)?;
     for d in &dlls {
         note(d);
+        crate::native_arch::attach(&d.name, &d.image)?;
     }
     let chain = WithTitleDlls { inner: resolver };
     let mut stubbed_from = Vec::new();
@@ -354,7 +456,7 @@ pub fn run(
     victory_gpu::native::set_layer(layer.as_ptr())
         .map_err(|e| anyhow::anyhow!("no layer to present into: {e}"))?;
     let layer = layer.as_ptr();
-    // Debugging aid: VICTORY_FRAME_DUMP=<seconds>,<file.ppm> saves the last frame presented and
+    // Debugging aid: VICTORY_FRAME_DUMP=<seconds>,<file.ppm> saves (as `.png` unless `VICTORY_DUMP_FORMAT=ppm`) the last frame presented and
     // logs the frame count and the shader work refused so far, once.
     if let Some((secs, path)) = std::env::var("VICTORY_FRAME_DUMP")
         .ok()
@@ -374,8 +476,9 @@ pub fn run(
             if let Some((w, h, bgra)) = victory_gpu::native::last_frame() {
                 let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
                 out.extend(bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
-                let _ = std::fs::write(&path, out);
-                tracing::warn!(w, h, path, "frame saved");
+                victory_gpu::native::dump::write_image(std::path::Path::new(&path), out);
+                let path = victory_gpu::native::dump::image_path(std::path::Path::new(&path));
+                tracing::warn!(w, h, path = %path.display(), "frame saved");
             }
         });
     }
@@ -386,9 +489,17 @@ pub fn run(
         // run title code.
         unsafe { native::run_entry_with(launch.0, &launch.1) }
     };
+    // Statistics: the HUD in a window (`VICTORY_STATS`, the backquote key), the log line
+    // (`VICTORY_STATS_LOG`) in any run.
+    victory_gpu::stats::init(!headless, option_env!("VICTORY_COMMIT"));
     let code = if headless {
         go()?
     } else {
+        // A window shows the host's loading indicator until the title draws content
+        // (`VICTORY_NO_LOADING=1` turns it off); headless runs never draw it.
+        if !victory_gpu::loading::enable() {
+            tracing::info!("loading indicator off (VICTORY_NO_LOADING)");
+        }
         // AppKit owns this (the main) thread; the title runs on its own.
         crate::window::run(layer, go)?.unwrap_or(0)
     };
@@ -406,15 +517,7 @@ unsafe impl Send for Launch {}
 /// bridged ones (the title is Windows x64), the runtime's physical-memory pools feed the GPU's
 /// pool table, and fence events signal the title's event handles.
 fn connect_gpu() {
-    victory_gpu::object::set_bridge(victory_gpu::object::Bridge {
-        is_bridged: native::is_bridged,
-        copy_of: native::bridged_copy_of,
-        expose: |this, len, area| {
-            // SAFETY: forwarded: a live object of ours whose first word is such a table.
-            unsafe { native::expose_object(this, len, area) }
-        },
-        declare_win64: native::declare_win64,
-    });
+    victory_gpu::object::set_bridge(crate::native_arch::gpu_bridge());
     victory_hle::modules::xmem_physical::set_observer(Some(std::sync::Arc::new(PoolFeed(
         victory_gpu::native::pool_observer(),
     ))));

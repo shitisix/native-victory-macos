@@ -193,6 +193,12 @@ fn virtual_key(code: u16) -> Option<u8> {
     })
 }
 
+/// The statistics overlay's toggle: backquote (`kVK_ANSI_Grave`, 50) or the key left of 1 on ISO
+/// keyboards (`kVK_ISO_Section`, 10). Neither is mapped to the title (`virtual_key`).
+fn is_stats_key(code: u16) -> bool {
+    matches!(code, 10 | 50)
+}
+
 /// Maps a macOS Carbon modifier key code (`kVK_*`) to its Windows virtual key
 /// and corresponding `NSEventModifierFlags` bit.
 fn modifier_key(code: u16) -> Option<(u8, usize)> {
@@ -233,6 +239,17 @@ unsafe fn key_event(event: *mut AnyObject) -> bool {
         unsafe { (msg_send![event, keyCode], msg_send![event, modifierFlags]) };
     if flags & (1 << 20) != 0 {
         return false;
+    }
+    if is_stats_key(code) {
+        // The statistics overlay's toggle, not the title's: off, basic, detailed (key-down only,
+        // not its repeats).
+        // SAFETY: a key event's plain getter.
+        let repeat: Bool = unsafe { msg_send![event, isARepeat] };
+        if kind == 10 && !repeat.as_bool() {
+            let page = victory_gpu::stats::toggle();
+            tracing::info!(page, "statistics overlay");
+        }
+        return true;
     }
     if let Some(vk) = virtual_key(code) {
         victory_hle::modules::gameinput::set_live_key(vk, kind == 10);
@@ -462,6 +479,9 @@ mod tests {
         assert_eq!(got, want.map(Some));
         assert_eq!(virtual_key(10), None); // section sign: not mapped
         assert_eq!(virtual_key(50), None);
+        // Those two toggle the statistics overlay instead; no pad key does.
+        assert!(is_stats_key(10) && is_stats_key(50));
+        assert!([36, 49, 53, 51, 48, 123, 13, 0, 2, 12, 14, 6, 8, 122].iter().all(|&c| !is_stats_key(c)));
         // Full keyboard additions: digits, function keys, navigation, modifiers.
         assert_eq!(virtual_key(18), Some(b'1'));
         assert_eq!(virtual_key(122), Some(0x70)); // F1
@@ -509,6 +529,13 @@ mod tests {
             // SAFETY: real NSEvent just constructed.
             assert!(unsafe { key_event(ret_up) });
             assert!(!victory_hle::modules::gameinput::is_live_key_down(0x0D));
+
+            // The statistics toggle (backquote, 50) is consumed and reaches no title key.
+            for kind in [10, 11] {
+                // SAFETY: real NSEvent just constructed.
+                assert!(unsafe { key_event(make_key(kind, 0, 50)) });
+                assert!((0..=255u8).all(|vk| !victory_hle::modules::gameinput::is_live_key_down(vk)));
+            }
 
             // Cmd+Q (code 12, Command = 1 << 20) is left to AppKit (returns false).
             let cmd_q = make_key(10, 1 << 20, 12);
