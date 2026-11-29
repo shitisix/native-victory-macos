@@ -18,7 +18,7 @@
 set -u
 what="${1:?usage: snap.sh cut|play|build <worktree> ...}"; shift
 wt="$(cd "${1:?worktree}" && pwd)"; shift
-data="$HOME/native-victory"
+data="${NV_WORK:-$HOME/native-victory}"
 host="${NV_PRO_HOST:-second-mac.local}"
 # Builds on this Mac (AGENT-RULES 10), into the external disk.
 tdir="${CARGO_TARGET_DIR:-${NV_WORK:-$HOME/native-victory}/targets/$(git -C "$wt" rev-parse --abbrev-ref HEAD | tr / -)}"

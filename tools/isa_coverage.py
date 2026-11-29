@@ -12,6 +12,7 @@ Static: reads the XML and the Rust sources, builds nothing.
 family is an upper bound: a prefix rule exists, its body may still refuse some members.
 """
 import argparse
+import os
 import csv
 import re
 import sys
@@ -20,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home()
-NV = HOME / "native-victory"
+NV = Path(os.environ.get("NV_WORK", str(HOME / "native-victory")))
 SHADERS = Path("${NV_WORK:-$HOME/native-victory}/shaders")
 
 TRANSLATOR_SRC = [

@@ -15,7 +15,7 @@ src="$(cd "${1:?capture or snapshot dir}" && pwd)"; shift
 trace="${1:?out.gputrace}"; shift
 names=""; if [[ $# -gt 0 && "$1" != "--" ]]; then names="$1"; shift; fi
 [[ "${1:-}" == "--" ]] && shift
-data="$HOME/native-victory"
+data="${NV_WORK:-$HOME/native-victory}"
 tdir="${CARGO_TARGET_DIR:-${NV_WORK:-$HOME/native-victory}/targets/$(git -C "$wt" rev-parse --abbrev-ref HEAD | tr / -)}"
 bin="$tdir/x86_64-apple-darwin/release/victory"
 (cd "$wt" && CARGO_TARGET_DIR="$tdir" nice cargo +1.98.1 build --release -j8 --target x86_64-apple-darwin -p victory 2>&1 | grep -E '^error' -A8)

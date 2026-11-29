@@ -18,6 +18,11 @@ This repository is a private working tree built on top of the public
 the work listed in [CHANGELOG.md](CHANGELOG.md): speed switches, a sync fix, a GFX10 interpreter and shader judge, a
 frame profiler, capture and replay tools, and the guard that keeps game data out.
 
+> [!NOTE]
+> **Published early, on purpose.** The port runs in the world but is slow and the picture still has known defects.
+> It is public now so people can help: start with the pinned tracking issue, [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)
+> and [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Native, and what is not native yet
 
 <p align="center"><img src="docs/images/architecture.svg" alt="Architecture: title code, recompiler, system calls, native host, shader translator, Metal" width="100%"></p>
@@ -214,7 +219,7 @@ in (see each commit body): Bahadir (arm64 jump-table recovery, native host, inpu
 | ScarlettMac | A patch queue on pragya's tree; read for what it avoided. |
 | [ProjectLeonida](https://github.com/ProjectLeonida) (NotRexed, Mandy) and Mandy-MacOS (coinbaselarper) | RDNA2 hardware measurements used as the model for float edge cases, the ISA coverage metric, and the host-lock write-ups. |
 | kylepelham/El1xr | Picture and shader fix catalogue (D16_INT, LDS_SUBWORD_CAS, SCC_SIGNED_ADD, sample mask). Read, not ported. |
-| [Deya012/gta6-macos-metal](https://github.com/Deya012/gta6-macos-metal) | Autorelease pools around Metal submits and 16 MiB pool windows. Read, not ported. |
+| [Deya012's macOS Metal port](https://github.com/Deya012/gta6-macos-metal) | Autorelease pools around Metal submits and 16 MiB pool windows. Read, not ported. |
 | [jussisma/VIctory-Metal](https://github.com/jussisma/VIctory-Metal) | Rect-list expansion and position export checks. Read, not ported. |
 
 ### Tools and documentation we rely on

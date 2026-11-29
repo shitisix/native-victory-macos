@@ -12,7 +12,7 @@
 # The capture is game data: it stays under $NV_WORK. Default capture: capture-1780.
 set -u
 wt="$(cd "${1:?usage: replay.sh <worktree> [capture] [baseline result.tsv] [-- options]}" && pwd)"; shift
-data="$HOME/native-victory"
+data="${NV_WORK:-$HOME/native-victory}"
 capture="${1:-$data/captures/capture-1780}"; [[ $# -gt 0 ]] && shift
 capture="${capture%/}"
 baseline="${1:-}"; [[ $# -gt 0 ]] && shift
