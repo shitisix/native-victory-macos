@@ -1532,7 +1532,7 @@ impl<B: PresentBackend> Title<B> {
         let view = if wd.format == rd.format {
             w.texture.clone()
         } else {
-            let v = ViewDesc { format: rd.format, mips: (0, usize::MAX), slices: (0, usize::MAX) };
+            let v = ViewDesc { cube: false, format: rd.format, mips: (0, usize::MAX), slices: (0, usize::MAX) };
             match self.host.backend.create_texture_view(&w.texture, &v) {
                 Ok(v) => Arc::new(v),
                 Err(error) => {
@@ -1638,6 +1638,7 @@ impl<B: PresentBackend> Title<B> {
                 return Some((t.texture.clone(), own));
             }
             let view = ViewDesc {
+                cube: false,
                 format,
                 mips: if base { (0, usize::MAX) } else { (mip, 1) },
                 slices: if base { (0, usize::MAX) } else { (slice, 1) },

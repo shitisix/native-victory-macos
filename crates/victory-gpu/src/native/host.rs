@@ -1205,7 +1205,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let unordered = matches!(view, crate::descriptor::View::Unordered(..));
         Some(match decode(&view, &resources)? {
             Decoded::Buffer { addr, size, typed } => Bound::Buffer { addr, size, typed, stride, unordered },
-            Decoded::Image { resource, mips, slices, format } => {
+            Decoded::Image { resource, mips, slices, format, cube } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else { return None };
                 let twin = format.and_then(|f| self.depth_twin(resource, tex, f, unordered));
                 let (tex, format) = match &twin {
@@ -1216,6 +1216,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let desc = ViewDesc {
                             format,
+                            cube,
                             mips: (first as usize, count as usize),
                             slices: slices.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)),
                         };
@@ -1417,6 +1418,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                 mips,
                 slices,
                 format,
+                cube,
             } => {
                 let Some(Res::Texture(tex)) = resources.get(&resource) else {
                     return Ok(false);
@@ -1444,6 +1446,7 @@ impl<B: GraphicsBackend> NativeHost<B> {
                     (Some((first, count)), Some(format)) if count > 0 => {
                         let desc = ViewDesc {
                             format,
+                            cube,
                             mips: (first as usize, count as usize),
                             slices: slices.map_or((0, usize::MAX), |(first, count)| {
                                 (first as usize, count as usize)

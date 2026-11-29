@@ -310,6 +310,18 @@ pub(crate) fn format_index(f: &Format) -> u8 {
         R8Snorm => 49,
         Rgb10a2Uint => 50,
         S8Plane => 51,
+        Bc2Srgb => 52,
+        Bc4Snorm => 53,
+        Bc5Snorm => 54,
+        R8Sint => 55,
+        Rg8Sint => 56,
+        Rgba8Sint => 57,
+        R16Sint => 58,
+        Rg16Sint => 59,
+        Rgba16Sint => 60,
+        R32Sint => 61,
+        Rg32Sint => 62,
+        Rgba32Sint => 63,
     }
 }
 
@@ -325,6 +337,7 @@ listed!(Format, format_index, [
     Format::Bc3Srgb, Format::Bgr5a1Unorm, Format::Abgr4Unorm, Format::Bc6hSigned,
     Format::Rgba16Uint, Format::Rgba8Snorm, Format::Rg16Snorm, Format::R16Snorm, Format::R8Snorm,
     Format::Rgb10a2Uint, Format::S8Plane,
+    Format::Bc2Srgb, Format::Bc4Snorm, Format::Bc5Snorm, Format::R8Sint, Format::Rg8Sint, Format::Rgba8Sint, Format::R16Sint, Format::Rg16Sint, Format::Rgba16Sint, Format::R32Sint, Format::Rg32Sint, Format::Rgba32Sint,
 ]);
 
 impl Wire for Viewport {
@@ -451,13 +464,13 @@ impl Wire for ClearRect {
 
 impl Wire for ViewDesc {
     fn put(&self, out: &mut Vec<u8>) {
-        let ViewDesc { format, mips, slices } = *self;
+        let ViewDesc { format, mips, slices, cube: _ } = *self;
         format.put(out);
         mips.put(out);
         slices.put(out);
     }
     fn get(from: &mut Dec) -> Result<Self, Bad> {
-        Ok(ViewDesc { format: Wire::get(from)?, mips: Wire::get(from)?, slices: Wire::get(from)? })
+        Ok(ViewDesc { cube: false, format: Wire::get(from)?, mips: Wire::get(from)?, slices: Wire::get(from)? })
     }
 }
 

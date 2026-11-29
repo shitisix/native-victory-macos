@@ -37,6 +37,8 @@ pub enum Decoded {
         mips: Option<(u32, u32)>,
         slices: Option<(u32, u32)>,
         format: Option<Format>,
+        /// A cube or cube array SRV: the texture is an array of faces.
+        cube: bool,
     },
     Sampler {
         desc: SamplerDesc,
@@ -49,6 +51,9 @@ const BUFFER: u32 = 1;
 /// SRV `ViewDimension` of `Texture2D`; UAV's numbering is the same up to 3D.
 const TEXTURE_2D: u32 = 4;
 const TEXTURE_2D_ARRAY: u32 = 5;
+/// SRV `ViewDimension` of `TextureCube` and `TextureCubeArray`.
+const TEXTURE_CUBE: u32 = 9;
+const TEXTURE_CUBE_ARRAY: u32 = 10;
 const FLAG_RAW: u32 = 1;
 
 /// Bytes per element of a buffer view and the range it covers from `base`.
@@ -124,8 +129,94 @@ pub fn format(dxgi: u32) -> Option<Format> {
         86 => Format::Bgr5a1Unorm,
         // B4G4R4A4: its title bytes are converted at upload (`textures::to_host`).
         115 => Format::Abgr4Unorm,
-        _ => return None,
+        // Signed-normalized, sint and sRGB/signed BC families (exact Metal equivalents).
+        31 => Format::Rgba8Snorm,
+        37 => Format::Rg16Snorm,
+        58 => Format::R16Snorm,
+        63 => Format::R8Snorm,
+        75 => Format::Bc2Srgb,
+        81 => Format::Bc4Snorm,
+        84 => Format::Bc5Snorm,
+        4 => Format::Rgba32Sint,
+        14 => Format::Rgba16Sint,
+        18 => Format::Rg32Sint,
+        32 => Format::Rgba8Sint,
+        38 => Format::Rg16Sint,
+        43 => Format::R32Sint,
+        52 => Format::Rg8Sint,
+        59 => Format::R16Sint,
+        64 => Format::R8Sint,
+        code => {
+            unmapped::seen(code);
+            return None;
+        }
     })
+}
+
+/// Counts of the DXGI codes `format` could not map, to know which ones the title asks for.
+pub(crate) mod unmapped {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const SLOTS: usize = 256;
+    static COUNTS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts `code`, logging it the first time it is seen.
+    pub(crate) fn seen(code: u32) {
+        let slot = (code as usize).min(SLOTS - 1);
+        if COUNTS[slot].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(dxgi = code, "unmapped DXGI format (first sight)");
+        }
+    }
+
+    /// (code, count) for every code seen, ascending.
+    pub(crate) fn counts() -> Vec<(u32, u64)> {
+        (0..SLOTS).map(|c| (c as u32, COUNTS[c].load(Relaxed))).filter(|&(_, n)| n > 0).collect()
+    }
+
+    /// One line with every code and its count and the total, when the total grew since the last call.
+    pub(crate) fn log_totals() {
+        let counts = counts();
+        let total: u64 = counts.iter().map(|c| c.1).sum();
+        if total == 0 || LOGGED.swap(total, Relaxed) == total {
+            return;
+        }
+        let list: Vec<String> = counts.iter().map(|(c, n)| format!("{c}x{n}")).collect();
+        tracing::info!(total, codes = %list.join(" "), "unmapped DXGI formats so far");
+    }
+}
+
+/// Counts of the texture views `texture_view` drops, by reason and DXGI code (SRV or UAV).
+pub(crate) mod drops {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static COUNTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts a dropped view, logging each new (reason, code, kind) key once.
+    pub(crate) fn seen(reason: &str, console_code: u32, unordered: bool) {
+        let code = crate::resource::pc_format(console_code);
+        let key = format!("{reason}/{}/dxgi{code}", if unordered { "uav" } else { "srv" });
+        let mut m = COUNTS.lock().unwrap();
+        let n = m.entry(key.clone()).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            tracing::warn!(key = %key, console = console_code, "dropped texture view (first sight)");
+        }
+    }
+
+    /// One line with every key and count and the total, when the total grew since the last call.
+    pub(crate) fn log_totals() {
+        let m = COUNTS.lock().unwrap();
+        let total: u64 = m.values().sum();
+        if total == 0 || LOGGED.swap(total, Relaxed) == total {
+            return;
+        }
+        let list: Vec<String> = m.iter().map(|(k, n)| format!("{k}={n}")).collect();
+        tracing::info!(total, drops = %list.join(" "), "dropped texture views so far");
+    }
 }
 
 /// The view-stride table's dword for `view` (`victory_shader::emit`, "Buffer views at computed
@@ -205,9 +296,19 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
     } else {
         format(d[0])
     };
-    let slices = if d[1] == TEXTURE_2D_ARRAY {
+    // A cube view: faces 0-5 (cube), or `NumCubes` cubes from face `First2DArrayFace`.
+    let cube = !unordered && matches!(d[1], TEXTURE_CUBE | TEXTURE_CUBE_ARRAY);
+    let slices = if cube {
+        if mips.1 == 0 || format.is_none() {
+            drops::seen(if mips.1 == 0 { "empty-cube" } else { "fmt-none-cube" }, d[0], unordered);
+            return None;
+        }
+        Some(if d[1] == TEXTURE_CUBE { (0, 6) } else { (d[6], d[7].saturating_mul(6)) })
+    } else if d[1] == TEXTURE_2D_ARRAY {
         // An empty or unrepresentable array view must not fall back to the whole texture.
         if layers.1 == 0 || mips.1 == 0 || format.is_none() {
+            let why = if layers.1 == 0 || mips.1 == 0 { "empty-array" } else { "fmt-none-array" };
+            drops::seen(why, d[0], unordered);
             return None;
         }
         Some(layers)
@@ -219,6 +320,7 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
         mips: Some(mips),
         slices,
         format,
+        cube,
     })
 }
 
@@ -331,9 +433,10 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
                 mips: None,
                 slices: None,
                 format: None,
+                cube: false,
             }),
         },
-        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
+        View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY | TEXTURE_CUBE | TEXTURE_CUBE_ARRAY) => {
             texture_view(*r, false, d)
         }
         View::Unordered(r, _, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
@@ -344,6 +447,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             mips: None,
             slices: None,
             format: format(d[0]),
+            cube: false,
         }),
         View::ConsoleSampler(w) => Some(sampler(&crate::sampler::console_fields(w))),
         // shortcut: the plain D3D12 sampler description (13 words) is not decoded; titles on this
@@ -419,6 +523,40 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
 
 #[cfg(test)]
 mod tests {
+    /// The snorm, sint and BC sRGB/signed codes map to their exact families, with their block
+    /// sizes; typeless and 3-channel codes stay unmapped and are counted.
+    #[test]
+    fn snorm_sint_and_bc_codes_map_exactly() {
+        use super::{Format as F, format};
+        for (dxgi, want, block) in [
+            (31, F::Rgba8Snorm, (1, 4)),
+            (37, F::Rg16Snorm, (1, 4)),
+            (58, F::R16Snorm, (1, 2)),
+            (63, F::R8Snorm, (1, 1)),
+            (75, F::Bc2Srgb, (4, 16)),
+            (81, F::Bc4Snorm, (4, 8)),
+            (84, F::Bc5Snorm, (4, 16)),
+            (4, F::Rgba32Sint, (1, 16)),
+            (14, F::Rgba16Sint, (1, 8)),
+            (18, F::Rg32Sint, (1, 8)),
+            (32, F::Rgba8Sint, (1, 4)),
+            (38, F::Rg16Sint, (1, 4)),
+            (43, F::R32Sint, (1, 4)),
+            (52, F::Rg8Sint, (1, 2)),
+            (59, F::R16Sint, (1, 2)),
+            (64, F::R8Sint, (1, 1)),
+        ] {
+            assert_eq!(format(dxgi), Some(want), "dxgi {dxgi}");
+            assert_eq!(want.block(), block, "dxgi {dxgi}");
+        }
+        assert!(format(32).unwrap().is_integer() && !format(31).unwrap().is_integer());
+        let before = super::unmapped::counts().iter().find(|c| c.0 == 6).map_or(0, |c| c.1);
+        assert_eq!(format(6), None);
+        assert_eq!(format(1), None);
+        let after = super::unmapped::counts().iter().find(|c| c.0 == 6).map_or(0, |c| c.1);
+        assert!(after > before);
+    }
+
     /// A console sampler's comparison function and LOD bounds reach the host sampler: less (2)
     /// compares, never (1) and always (8) do not; without a mip filter the maximum is the minimum.
     #[test]
@@ -595,12 +733,28 @@ mod tests {
         }
     }
 
+    /// A cube SRV is a cube view of the array's faces, not the whole array (the host read zeros
+    /// from a 2D array where the shader sampled a cube: 06bb6e72 and its family).
+    #[test]
+    fn cube_srvs_are_cube_views_of_six_slices() {
+        let mut srv = [0; 10];
+        (srv[0], srv[1], srv[4], srv[5]) = (28, TEXTURE_CUBE, 0, 3);
+        let Some(Decoded::Image { mips, slices, cube, .. }) = decode(&View::Shader(7, Some(srv)), &Resources::new()) else {
+            panic!("expected a texture view");
+        };
+        assert_eq!((mips, slices, cube), (Some((0, 3)), Some((0, 6)), true));
+        (srv[1], srv[6], srv[7]) = (TEXTURE_CUBE_ARRAY, 2, 3);
+        let Some(Decoded::Image { slices, cube, .. }) = decode(&View::Shader(7, Some(srv)), &Resources::new()) else {
+            panic!("expected a texture view");
+        };
+        assert_eq!((slices, cube), (Some((2, 18)), true));
+    }
     #[test]
     fn default_srv_uses_the_whole_registered_resource() {
         let resources = Resources::from([(7, Res::Texture(())), (8, Res::Buffer(0x1000, 256))]);
         assert_eq!(
             decode(&View::Shader(7, None), &resources),
-            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None })
+            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, cube: false })
         );
         assert_eq!(
             decode(&View::Shader(8, None), &resources),
@@ -610,7 +764,7 @@ mod tests {
         // A texture UAV with no description is the texture too (mip 0 is its level 0).
         assert_eq!(
             decode(&View::Unordered(7, 0, None), &resources),
-            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None })
+            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None, cube: false })
         );
     }
 

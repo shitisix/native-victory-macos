@@ -380,6 +380,7 @@ fn texture_views_and_sampler_filters() {
         .create_texture_view(
             &t,
             &ViewDesc {
+                cube: false,
                 format: Format::Rgba8Unorm,
                 mips: (1, 1),
                 slices: (0, 1),
@@ -405,6 +406,7 @@ fn texture_views_and_sampler_filters() {
         .create_texture_view(
             &t,
             &ViewDesc {
+                cube: false,
                 format: Format::Rgba8UnormSrgb,
                 mips: (0, 1),
                 slices: (0, 1),
@@ -416,7 +418,7 @@ fn texture_views_and_sampler_filters() {
 
     // A format Metal cannot cast the texture to is an error, not Metal's assertion (a title view
     // left over a resource object the title made anew); one of the same texel size is a view.
-    let view = |format| m.create_texture_view(&t, &ViewDesc { format, mips: (0, 1), slices: (0, 1) });
+    let view = |format| m.create_texture_view(&t, &ViewDesc { cube: false, format, mips: (0, 1), slices: (0, 1) });
     for format in [Format::R8Unorm, Format::Bc1, Format::Rgba16Float, Format::D32Float] {
         assert!(view(format).is_err(), "{format:?}");
     }
@@ -424,7 +426,7 @@ fn texture_views_and_sampler_filters() {
         assert!(view(format).is_ok(), "{format:?}");
     }
     let bc = m.create_texture(&d2(Format::Bc7, 4, 4)).unwrap();
-    let view = |format| m.create_texture_view(&bc, &ViewDesc { format, mips: (0, 1), slices: (0, 1) });
+    let view = |format| m.create_texture_view(&bc, &ViewDesc { cube: false, format, mips: (0, 1), slices: (0, 1) });
     assert!(view(Format::Bc7Srgb).is_ok() && view(Format::Bc3).is_err() && view(Format::Rgba32Float).is_err());
 
     // Filters: a 2x2 texture, red 0 | 255 (both rows), sampled on a 4x4 grid. Nearest only ever

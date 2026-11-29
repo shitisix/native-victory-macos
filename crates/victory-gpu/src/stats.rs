@@ -695,6 +695,8 @@ fn gather(prev: &mut Totals) -> Sample {
     s.commit = COMMIT.get().copied();
     s.refusals = crate::native::paths::top_reason_counts(5);
     s.paths = crate::native::paths::summary();
+    crate::native::descriptors::unmapped::log_totals();
+    crate::native::descriptors::drops::log_totals();
     let ds = DSTORAGE.each_ref().map(|a| a.load(Relaxed));
     s.dstorage_requests = since(&mut prev.dstorage[0], ds[0]);
     s.dstorage_bytes = since(&mut prev.dstorage[1], ds[1]);

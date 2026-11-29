@@ -503,6 +503,12 @@ fn packed(format: Format, width: u32, height: u32, layers: u32, depth: u32, byte
     (0..layers as usize).flat_map(|s| bytes[s * stride..s * stride + want.min(stride)].iter().copied()).collect()
 }
 
+/// Whether the program samples a cube. A snapshot entry does not say cube (dim 1 is an array of
+/// layers), so a six-layer array of such a program is bound as the cube the console had.
+fn uses_cube(p: &victory_shader::NativeProgram) -> bool {
+    oracle::Program::new(&p.code, p.wave64)
+        .is_ok_and(|pr| pr.insts.iter().any(|i| i.inst.text(p.wave64).contains("IMG_CUBE")))
+}
 /// An entry's console descriptor; images copied into `mem.own` at `next`.
 fn descriptor(e: &Entry, mem: &mut TitleMemory, next: &mut u64) -> Result<[u32; 8], String> {
     let vsharp = |base: u64, stride: u32, records: u32, format: u32, oob: u32| -> [u32; 8] {
@@ -671,6 +677,7 @@ pub fn judge(snap: &Snapshot, t: &mut MetalTitle) -> Vec<String> {
         Err(e) => return vec![line("-", "HARNESS", &e)],
     };
     let program = d.program.clone();
+    let cube = uses_cube(&p);
     let appends = program.insts.iter().any(|i| {
         let t = i.inst.text(p.wave64);
         (t.contains("atomic") && t.contains("glc")) || t.contains("_rtn") || t.starts_with("ds_append") || t.starts_with("ds_consume")
@@ -852,6 +859,7 @@ pub fn judge(snap: &Snapshot, t: &mut MetalTitle) -> Vec<String> {
                     let dx = if stencil_view && !*unordered { 22 } else { dx };
                     let vdim = match dim {
                         2 => 8,
+                        1 if cube && *layers == 6 && !*unordered => 9,
                         1 => 5,
                         _ => 4,
                     };

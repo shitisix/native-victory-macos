@@ -15,7 +15,7 @@ fn texture(h: &Host, desc: TextureDesc) -> Tex {
 }
 
 fn view(h: &Host, t: &Tex, format: Format, mip: usize, slices: (usize, usize)) -> Tex {
-    Arc::new(h.backend.create_texture_view(t, &ViewDesc { format, mips: (mip, 1), slices }).unwrap())
+    Arc::new(h.backend.create_texture_view(t, &ViewDesc { cube: false, format, mips: (mip, 1), slices }).unwrap())
 }
 
 fn read(h: &Host, t: &Tex, mip: usize, slice: usize, w: usize, h_: usize, texel: usize) -> Vec<u8> {

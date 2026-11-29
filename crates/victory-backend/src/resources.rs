@@ -77,6 +77,20 @@ pub enum Format {
     R16Snorm,
     R8Snorm,
     Rgb10a2Uint,
+    /// BC2 sRGB (DXGI `BC2_UNORM_SRGB`).
+    Bc2Srgb,
+    /// Signed BC4 and BC5 (DXGI `BC4_SNORM`, `BC5_SNORM`: normal maps).
+    Bc4Snorm,
+    Bc5Snorm,
+    R8Sint,
+    Rg8Sint,
+    Rgba8Sint,
+    R16Sint,
+    Rg16Sint,
+    Rgba16Sint,
+    R32Sint,
+    Rg32Sint,
+    Rgba32Sint,
 }
 
 impl Format {
@@ -86,14 +100,14 @@ impl Format {
         match self {
             Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | R32Float | D32Float => (1, 4),
             Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rg16Float | Rg16Unorm | R32Uint | Rgb9e5Float => (1, 4),
-            Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
+            Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint | Rgba8Sint | Rg16Sint | R32Sint => (1, 4),
             D32FloatS8 => (1, 8),
-            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
-            Bc1 | Bc1Srgb | Bc4 => (4, 8),
-            Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
-            R8Unorm | A8Unorm | R8Uint | R8Snorm | S8Plane => (1, 1),
-            R16Unorm | R16Float | R16Uint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
-            Rgba32Float | Rgba32Uint => (1, 16),
+            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint | Rgba16Sint | Rg32Sint => (1, 8),
+            Bc1 | Bc1Srgb | Bc4 | Bc4Snorm => (4, 8),
+            Bc2 | Bc2Srgb | Bc3 | Bc3Srgb | Bc5 | Bc5Snorm | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
+            R8Unorm | A8Unorm | R8Uint | R8Snorm | R8Sint | S8Plane => (1, 1),
+            R16Unorm | R16Float | R16Uint | R16Snorm | R16Sint | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Rg8Sint | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
+            Rgba32Float | Rgba32Uint | Rgba32Sint => (1, 16),
         }
     }
 
@@ -112,6 +126,15 @@ impl Format {
                 | R16Uint
                 | Rgba16Uint
                 | Rgb10a2Uint
+                | R8Sint
+                | Rg8Sint
+                | Rgba8Sint
+                | R16Sint
+                | Rg16Sint
+                | Rgba16Sint
+                | R32Sint
+                | Rg32Sint
+                | Rgba32Sint
         )
     }
 
@@ -173,6 +196,9 @@ pub struct ViewDesc {
     pub mips: (usize, usize),
     /// First slice, count.
     pub slices: (usize, usize),
+    /// Seen as a cube (six slices) or a cube array (a multiple of six): the SRV dimension a
+    /// cube sample needs; the texture itself is an array.
+    pub cube: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -115,6 +115,7 @@ fn array_texture_ranges_reach_the_backend_for_object_and_placed_views() {
                 host.backend.views.borrow().last().copied(),
                 Some(ViewDesc {
                     format: Format::Rgba8Unorm,
+                    cube: false,
                     mips: (1, if unordered { 1 } else { 3 }),
                     slices: (2, if unordered { 1 } else { 4 }),
                 })
@@ -605,10 +606,10 @@ fn table_records_copied_by_the_title_are_mirrored_at_submission() {
 fn a_texture_view_is_made_once_per_texture_and_view() {
     let Some(h) = host() else { return };
     let tex = h.texture(&TextureDesc { mips: 2, ..TextureDesc::d2(Format::Rgba8Unorm, 8, 8) }).unwrap();
-    let desc = ViewDesc { format: Format::Rgba8Unorm, mips: (1, 1), slices: (0, 1) };
+    let desc = ViewDesc { cube: false, format: Format::Rgba8Unorm, mips: (1, 1), slices: (0, 1) };
     let a = h.texture_view(&tex, desc).unwrap();
     assert!(Arc::ptr_eq(&a, &h.texture_view(&tex, desc).unwrap()));
-    let other = ViewDesc { mips: (0, 1), ..desc };
+    let other = ViewDesc { cube: false, mips: (0, 1), ..desc };
     assert!(!Arc::ptr_eq(&a, &h.texture_view(&tex, other).unwrap()));
     let tex2 = h.texture(&TextureDesc { mips: 2, ..TextureDesc::d2(Format::Rgba8Unorm, 8, 8) }).unwrap();
     assert!(!Arc::ptr_eq(&a, &h.texture_view(&tex2, desc).unwrap()));

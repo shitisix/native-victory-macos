@@ -18,7 +18,7 @@ fn round_trip<T: Wire + PartialEq + std::fmt::Debug>(v: &T) {
 }
 
 fn tex(key: u64) -> TexRef {
-    TexRef { key, view: Some(ViewDesc { format: Format::Rgba8UnormSrgb, mips: (1, 2), slices: (0, usize::MAX) }), unknown: 0 }
+    TexRef { key, view: Some(ViewDesc { cube: false, format: Format::Rgba8UnormSrgb, mips: (1, 2), slices: (0, usize::MAX) }), unknown: 0 }
 }
 
 /// One command of every kind, with every optional part present (and one draw without).

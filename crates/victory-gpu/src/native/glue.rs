@@ -1464,6 +1464,7 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
                     return;
                 };
                 let desc = victory_backend::resources::ViewDesc {
+                    cube: false,
                     format,
                     mips: (mip as usize, 1),
                     slices: slices.map_or((0, usize::MAX), |(first, count)| (first as usize, count as usize)),

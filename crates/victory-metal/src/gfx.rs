@@ -235,6 +235,18 @@ fn pixel_format(f: Format) -> MTLPixelFormat {
         Format::R16Snorm => MTLPixelFormat::R16Snorm,
         Format::R8Snorm => MTLPixelFormat::R8Snorm,
         Format::Rgb10a2Uint => MTLPixelFormat::RGB10A2Uint,
+        Format::Bc2Srgb => MTLPixelFormat::BC2_RGBA_sRGB,
+        Format::Bc4Snorm => MTLPixelFormat::BC4_RSnorm,
+        Format::Bc5Snorm => MTLPixelFormat::BC5_RGSnorm,
+        Format::R8Sint => MTLPixelFormat::R8Sint,
+        Format::Rg8Sint => MTLPixelFormat::RG8Sint,
+        Format::Rgba8Sint => MTLPixelFormat::RGBA8Sint,
+        Format::R16Sint => MTLPixelFormat::R16Sint,
+        Format::Rg16Sint => MTLPixelFormat::RG16Sint,
+        Format::Rgba16Sint => MTLPixelFormat::RGBA16Sint,
+        Format::R32Sint => MTLPixelFormat::R32Sint,
+        Format::Rg32Sint => MTLPixelFormat::RG32Sint,
+        Format::Rgba32Sint => MTLPixelFormat::RGBA32Sint,
     }
 }
 
@@ -1198,6 +1210,12 @@ impl ResourceBackend for Metal {
         } else {
             1
         };
+        // A cube sample reads a cube view: the array's six slices (or a multiple of six) as faces.
+        let view_ty = match (v.cube, ty, v.slices.1) {
+            (true, MTLTextureType::Type2DArray, 6) => MTLTextureType::TypeCube,
+            (true, MTLTextureType::Type2DArray, n) if n % 6 == 0 && n != usize::MAX => MTLTextureType::TypeCubeArray,
+            _ => ty,
+        };
         let (Some(levels), Some(layers)) =
             (fit(v.mips, t.tex.mipmapLevelCount()), fit(v.slices, slices))
         else {
@@ -1209,7 +1227,7 @@ impl ResourceBackend for Metal {
         // SAFETY: the ranges are inside the texture.
         let tex = unsafe {
             t.tex
-                .newTextureViewWithPixelFormat_textureType_levels_slices(format, ty, levels, layers)
+                .newTextureViewWithPixelFormat_textureType_levels_slices(format, view_ty, levels, layers)
         }
         .ok_or("newTextureView refused (format not view-compatible)")?;
         Ok(Texture { tex, format: title_format })
@@ -4276,6 +4294,23 @@ mod render_target_tests {
         assert!(metal.wait(&fence, 1, 2000), "draw did not complete");
     }
 
+    /// A cube view over six array slices is a cube texture for the shader: an array view of it
+    /// made a cube sample read zeros (06bb6e72 and its family).
+    #[test]
+    fn a_cube_view_of_six_slices_is_a_cube() {
+        let metal = Metal::new().expect("Metal device");
+        let mut desc = TextureDesc::d2(Format::Rgba8Unorm, 4, 4);
+        desc.dim = TexDim::D2Array;
+        desc.depth_or_layers = 6;
+        let texture = metal.create_texture(&desc).unwrap();
+        let view = |cube| {
+            let v = ViewDesc { format: Format::Rgba8Unorm, mips: (0, 1), slices: (0, 6), cube };
+            metal.create_texture_view(&texture, &v).unwrap().tex.textureType()
+        };
+        assert_eq!(view(true), MTLTextureType::TypeCube);
+        assert_eq!(view(false), MTLTextureType::Type2DArray);
+    }
+
     #[test]
     fn a_draw_into_a_narrowed_render_target_view_preserves_neighbors() {
         let metal = Metal::new().expect("Metal device");
@@ -4296,6 +4331,7 @@ mod render_target_tests {
             format: Format::Rgba8Unorm,
             mips: (1, 1),
             slices: (1, 1),
+            cube: false,
         }).expect("narrowed render target");
         assert_eq!((target.tex.width(), target.tex.height()), (4, 4));
 
