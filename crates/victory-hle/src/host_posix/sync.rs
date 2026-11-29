@@ -9,13 +9,16 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use victory_platform::sync::{wait_on_address, wake_all, wake_one};
 use victory_platform::thread;
 
+use victory_platform::sync::{EventHold, SemaphoreHold};
+
+use super::system::MutexObject;
 use super::{WAIT_OBJECT_0, WAIT_TIMEOUT, Waitable, set_error};
 
 const ERROR_TIMEOUT: u32 = 1460;
@@ -25,10 +28,6 @@ const ERROR_TIMEOUT: u32 = 1460;
 // then looks at its own objects.
 
 static EPOCH: AtomicU32 = AtomicU32::new(0);
-/// Wait-all takers go one at a time: one that took some objects and could
-/// not take the rest gives them back, and two doing it would starve.
-static WAIT_ALL: Mutex<()> = Mutex::new(());
-
 /// Threads in [`wait_multiple`]: with none, a signal makes no wake system call.
 static MULTI_WAITERS: AtomicU32 = AtomicU32::new(0);
 
@@ -50,18 +49,71 @@ pub(super) fn wait_multiple(objects: &[Waitable], all: bool, timeout: Option<Dur
     result
 }
 
+enum Held<'a> {
+    Event(EventHold<'a>),
+    Semaphore(SemaphoreHold<'a>),
+    /// A mutex the caller owns: always takeable, taken again.
+    Owned(&'a MutexObject),
+    Mutex(&'a MutexObject, SemaphoreHold<'a>),
+}
+
+impl Held<'_> {
+    fn signalled(&self) -> bool {
+        match self {
+            Held::Event(h) => h.signalled(),
+            Held::Semaphore(h) | Held::Mutex(_, h) => h.signalled(),
+            Held::Owned(_) => true,
+        }
+    }
+    fn take(&mut self) {
+        match self {
+            Held::Event(h) => h.take(),
+            Held::Semaphore(h) => h.take(),
+            Held::Mutex(m, h) => {
+                h.take();
+                m.took_free();
+            }
+            Held::Owned(m) => m.reenter(),
+        }
+    }
+}
+
+/// Wait-all: holds every object still (in address order, so two of these
+/// cannot deadlock), and takes all of them only if all are signalled. Nothing
+/// is taken and given back, so no other wait ever sees a transient take.
+fn take_all(objects: &[Waitable]) -> bool {
+    let key = |o: &Waitable| match o {
+        Waitable::Event(e) => Arc::as_ptr(e) as usize,
+        Waitable::Semaphore(s) => Arc::as_ptr(s) as usize,
+        Waitable::Mutex(m) => m.lock_addr(),
+    };
+    let mut order: Vec<&Waitable> = objects.iter().collect();
+    order.sort_by_key(|o| key(o));
+    // The same object under two handles is held (and taken) once.
+    order.dedup_by_key(|o| key(o));
+    let mut held: Vec<Held> = order
+        .into_iter()
+        .map(|o| match o {
+            Waitable::Event(e) => Held::Event(e.hold()),
+            Waitable::Semaphore(s) => Held::Semaphore(s.hold()),
+            Waitable::Mutex(m) if m.owned_by_caller() => Held::Owned(m),
+            Waitable::Mutex(m) => Held::Mutex(m, m.hold_free()),
+        })
+        .collect();
+    if !held.iter().all(Held::signalled) {
+        return false;
+    }
+    held.iter_mut().for_each(Held::take);
+    true
+}
+
 fn wait_registered(objects: &[Waitable], all: bool, timeout: Option<Duration>) -> u32 {
     let deadline = timeout.map(|t| Instant::now() + t);
     loop {
         let seen = EPOCH.load(Ordering::SeqCst);
         if all {
-            let _one_at_a_time = WAIT_ALL.lock().unwrap_or_else(|e| e.into_inner());
-            let taken = objects.iter().take_while(|o| o.try_take()).count();
-            if taken == objects.len() {
+            if take_all(objects) {
                 return WAIT_OBJECT_0;
-            }
-            for o in &objects[..taken] {
-                o.give_back();
             }
         } else if let Some(i) = objects.iter().position(Waitable::try_take) {
             return WAIT_OBJECT_0 + i as u32;
@@ -109,6 +161,11 @@ impl Cs {
         {
             return;
         }
+        let _w = victory_platform::frame::Span::wait_owned(
+            victory_platform::frame::Col::TitleLock,
+            self.0 as u64,
+            self.owner(),
+        );
         // 2 means locked with waiters, so unlocking knows to wake one.
         while word.swap(2, Ordering::Acquire) != 0 {
             wait_on_address(word, 2, None);
@@ -226,11 +283,16 @@ fn srw_try(word: &AtomicU32, shared: bool) -> Result<(), u32> {
 }
 
 fn srw_acquire(word: &AtomicU32, shared: bool) {
+    let Err(mut seen) = srw_try(word, shared) else {
+        return;
+    };
+    let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::TitleLock, word as *const AtomicU32 as u64);
     loop {
-        let Err(seen) = srw_try(word, shared) else {
-            return;
-        };
         srw_wait(word, seen, shared);
+        match srw_try(word, shared) {
+            Ok(()) => return,
+            Err(s) => seen = s,
+        }
     }
 }
 
@@ -307,6 +369,7 @@ fn sleep_condition(
 ) -> i32 {
     let word = condition(cv);
     let ticket = word.load(Ordering::Acquire);
+    let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::TitleWait, cv as u64);
     release();
     let deadline = (ms != u32::MAX).then(|| Instant::now() + Duration::from_millis(u64::from(ms)));
     loop {
@@ -389,12 +452,14 @@ pub extern "system" fn SleepConditionVariableSRW(
 }
 
 pub extern "system" fn WakeConditionVariable(cv: *mut c_void) {
+    victory_platform::frame::chain::signalled(cv as u64);
     let word = condition(cv);
     word.fetch_add(1, Ordering::AcqRel);
     wake_one(word);
 }
 
 pub extern "system" fn WakeAllConditionVariable(cv: *mut c_void) {
+    victory_platform::frame::chain::signalled(cv as u64);
     let word = condition(cv);
     word.fetch_add(1, Ordering::AcqRel);
     wake_all(word);
@@ -417,7 +482,7 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };
@@ -541,5 +606,243 @@ mod tests {
         let (slept, waited) = waiter.join().unwrap();
         assert_eq!(slept, 1);
         assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    // ---- Stress tests of the synchronisation rules (short, multi-threaded). ----
+    use crate::host_posix::{Waitable, WAIT_TIMEOUT as TIMEOUT};
+    use std::sync::atomic::AtomicBool;
+    use victory_platform::sync::{Event, Semaphore};
+
+    fn ev(manual: bool, set: bool) -> Arc<Event> {
+        Arc::new(Event::new(manual, set).unwrap())
+    }
+
+    #[test]
+    fn stress_critical_section_excludes_and_counts_recursion() {
+        let (_, cs) = cv_fixture();
+        let cs_addr = cs as usize;
+        let inside = Arc::new(AtomicU32::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let (inside, total) = (inside.clone(), total.clone());
+                std::thread::spawn(move || {
+                    let cs = cs_addr as *mut u8;
+                    for i in 0..20_000 {
+                        EnterCriticalSection(cs);
+                        if i % 3 == 0 {
+                            EnterCriticalSection(cs);
+                        }
+                        assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two inside");
+                        let v = total.load(Ordering::Relaxed);
+                        total.store(v + 1, Ordering::Relaxed);
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        if i % 3 == 0 {
+                            LeaveCriticalSection(cs);
+                        }
+                        LeaveCriticalSection(cs);
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 8 * 20_000);
+    }
+
+    #[test]
+    fn stress_srw_exclusive_excludes_shared() {
+        let lock = Box::leak(Box::new(0u64)) as *mut u64 as usize;
+        let writers = Arc::new(AtomicU32::new(0));
+        let readers = Arc::new(AtomicU32::new(0));
+        let hs: Vec<_> = (0..8)
+            .map(|t| {
+                let (w, r) = (writers.clone(), readers.clone());
+                std::thread::spawn(move || {
+                    let l = lock as *mut c_void;
+                    for i in 0..20_000 {
+                        if (i + t) % 4 == 0 {
+                            AcquireSRWLockExclusive(l);
+                            assert_eq!(w.fetch_add(1, Ordering::SeqCst), 0);
+                            assert_eq!(r.load(Ordering::SeqCst), 0, "reader with writer");
+                            w.fetch_sub(1, Ordering::SeqCst);
+                            ReleaseSRWLockExclusive(l);
+                        } else {
+                            AcquireSRWLockShared(l);
+                            r.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!(w.load(Ordering::SeqCst), 0, "writer with reader");
+                            r.fetch_sub(1, Ordering::SeqCst);
+                            ReleaseSRWLockShared(l);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stress_condvar_loses_no_wakeup() {
+        // Producer/consumer through a CS + CV: every item produced is consumed.
+        let (cv, cs) = cv_fixture();
+        let (cv_a, cs_a) = (cv as usize, cs as usize);
+        let queue = Arc::new(AtomicU64::new(0));
+        let consumed = Arc::new(AtomicU64::new(0));
+        const N: u64 = 20_000;
+        let cons: Vec<_> = (0..4)
+            .map(|_| {
+                let (q, c) = (queue.clone(), consumed.clone());
+                std::thread::spawn(move || {
+                    let (cv, cs) = (cv_a as *mut c_void, cs_a as *mut u8);
+                    loop {
+                        EnterCriticalSection(cs);
+                        while q.load(Ordering::Relaxed) == 0 {
+                            if c.load(Ordering::Relaxed) >= N {
+                                LeaveCriticalSection(cs);
+                                return;
+                            }
+                            // Never INFINITE-looping silently: 0 would be a bogus timeout.
+                            let r = SleepConditionVariableCS(cv, cs, u32::MAX);
+                            assert_eq!(r, 1, "INFINITE wait returned failure");
+                        }
+                        q.fetch_sub(1, Ordering::Relaxed);
+                        c.fetch_add(1, Ordering::Relaxed);
+                        let done = c.load(Ordering::Relaxed) >= N;
+                        LeaveCriticalSection(cs);
+                        if done {
+                            WakeAllConditionVariable(cv);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..N {
+            let (cv, cs) = (cv_a as *mut c_void, cs_a as *mut u8);
+            EnterCriticalSection(cs);
+            queue.fetch_add(1, Ordering::Relaxed);
+            LeaveCriticalSection(cs);
+            WakeConditionVariable(cv);
+        }
+        let t0 = Instant::now();
+        while consumed.load(Ordering::Relaxed) < N && t0.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(consumed.load(Ordering::Relaxed), N, "lost wakeups");
+        WakeAllConditionVariable(cv_a as *mut c_void);
+        for h in cons {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn auto_reset_event_wakes_exactly_one_and_manual_all() {
+        for manual in [false, true] {
+            let e = ev(manual, false);
+            let got = Arc::new(AtomicU32::new(0));
+            let hs: Vec<_> = (0..6)
+                .map(|_| {
+                    let (e, got) = (e.clone(), got.clone());
+                    std::thread::spawn(move || {
+                        if e.wait(Some(Duration::from_millis(600))) {
+                            got.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(150));
+            e.set();
+            for h in hs {
+                h.join().unwrap();
+            }
+            assert_eq!(got.load(Ordering::SeqCst), if manual { 6 } else { 1 }, "manual={manual}");
+        }
+    }
+
+    #[test]
+    fn semaphore_max_and_timeout_rules() {
+        let s = Semaphore::new(1, 2).unwrap();
+        assert_eq!(s.release(1), Some(1));
+        assert_eq!(s.release(1), None, "past max");
+        assert!(s.wait(Some(Duration::ZERO)) && s.wait(Some(Duration::ZERO)));
+        assert!(!s.wait(Some(Duration::ZERO)), "timeout 0 must not block");
+        // INFINITE waiter is only ever released by a signal.
+        let e = ev(false, false);
+        let e2 = e.clone();
+        let h = std::thread::spawn(move || e2.wait(None));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.is_finished(), "INFINITE wait returned early");
+        e.set();
+        assert!(h.join().unwrap());
+    }
+
+    #[test]
+    fn wait_all_does_not_resurrect_a_reset_manual_event() {
+        // A wait-all that takes M (manual, set) and cannot take S gives M back
+        // by SETTING it. If the title reset M in between, M comes back set
+        // although nobody set it: a ResetEvent is lost.
+        let m = ev(true, true);
+        let s = ev(false, false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (m2, s2, stop2) = (m.clone(), s.clone(), stop.clone());
+        let a = std::thread::spawn(move || {
+            let objs = [Waitable::Event(m2), Waitable::Event(s2)];
+            while !stop2.load(Ordering::Relaxed) {
+                assert_eq!(wait_multiple(&objs, true, Some(Duration::ZERO)), TIMEOUT);
+            }
+        });
+        let mut resurrected = 0;
+        for _ in 0..3000 {
+            m.set();
+            m.reset();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(300) {
+                std::hint::spin_loop();
+            }
+            if m.wait(Some(Duration::ZERO)) {
+                resurrected += 1;
+                m.reset();
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        a.join().unwrap();
+        assert_eq!(resurrected, 0, "manual-reset event set again after ResetEvent");
+    }
+
+    #[test]
+    fn wait_any_is_not_left_asleep_by_a_wait_all_giving_back() {
+        // Auto-reset E is set. A wait-all on {E, never} keeps taking and giving
+        // E back. A wait-any on {E, G} that looks in the window fails to take
+        // E; the give-back sets E but does not signal waiters of multi waits.
+        let mut lost = 0;
+        for _ in 0..200 {
+            let e = ev(false, false);
+            let (f, g) = (ev(false, false), ev(false, false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (e2, f2, stop2) = (e.clone(), f.clone(), stop.clone());
+            let a = std::thread::spawn(move || {
+                let objs = [Waitable::Event(e2), Waitable::Event(f2)];
+                while !stop2.load(Ordering::Relaxed) {
+                    wait_multiple(&objs, true, Some(Duration::ZERO));
+                }
+            });
+            e.set();
+            signalled();
+            let (e3, g3) = (e.clone(), g.clone());
+            let b = std::thread::spawn(move || {
+                let objs = [Waitable::Event(e3), Waitable::Event(g3)];
+                wait_multiple(&objs, false, Some(Duration::from_millis(150)))
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Relaxed);
+            a.join().unwrap();
+            let r = b.join().unwrap();
+            if r == TIMEOUT {
+                lost += 1;
+            }
+        }
+        assert_eq!(lost, 0, "wait-any timed out with its event set (lost wakeup)");
     }
 }
