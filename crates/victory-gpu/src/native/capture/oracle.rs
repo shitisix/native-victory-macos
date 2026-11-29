@@ -46,6 +46,7 @@ const PAGE: u64 = 4096;
 
 /// Title memory as the interpreter sees it: read through the pool table on first touch, then
 /// its own; plus memory of the oracle's own (descriptor tables, texture copies) in `own`.
+#[derive(Clone)]
 pub(super) struct TitleMemory {
     pub(super) table: Arc<PoolTable>,
     pub(super) pages: HashMap<u64, Option<Box<[u8]>>>,
@@ -111,7 +112,7 @@ pub(super) const TABLE_BASE: u64 = 0xF000_0000;
 
 /// The GFX10 unified format of a host texture format, with channel selects (x y z w as 4..7
 /// of the texel's channels): None when the interpreter cannot unpack it as the host stores it.
-pub(super) fn image_format(f: Format) -> Option<(u32, u32)> {
+pub(crate) fn image_format(f: Format) -> Option<(u32, u32)> {
     let xyzw = 4 | 5 << 3 | 6 << 6 | 7 << 9;
     // Numbers from LLVM's UfmtGFX10 (`SIDefines.h`), as `victory_gfx10_interp::mem::buffer_format`.
     Some(match f {

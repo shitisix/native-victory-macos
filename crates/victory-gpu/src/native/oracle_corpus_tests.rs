@@ -27,17 +27,32 @@ use victory_metal::metal::Metal;
 use victory_shader::native::{NativeProgram, ResourceType, RootType, StageIo};
 
 /// Title address of the pool every resource lives in, and its size.
-const POOL_VA: u64 = 0x30_0000_0000;
-const REGION: u64 = 1 << 19;
-const REGIONS: u64 = 256;
+pub(super) const POOL_VA: u64 = 0x30_0000_0000;
+pub(super) const REGION: u64 = 1 << 19;
+pub(super) const REGIONS: u64 = 256;
 /// Where the interpreter's descriptor tables are (a 32-bit address: tables arrive as one SGPR).
-const TABLE_VA: u64 = 0x1000_0000;
+pub(super) const TABLE_VA: u64 = 0x1000_0000;
 
-fn env(name: &str) -> Option<String> {
+/// The seed choice is a function of the container and of these three numbers only (the scoring
+/// run is the interpreter's, with no clock, thread or hash order in it). They were once the
+/// defaults here (96, 3, 5M steps) and the sweep scripts' environment (16, 2, 2M), so a judge
+/// run by hand and one run by the script picked different seeds: one set, here.
+const DEFAULT_SCORE_SEEDS: u64 = 16;
+const DEFAULT_GPU_SEEDS: usize = 2;
+const DEFAULT_STEPS: u64 = 2_000_000;
+
+/// (hash, seed, why): the GPU's result differs between passes in a few of them only.
+const KNOWN_RARE_RACES: &[(&str, u64, &str)] = &[(
+    "c309eb1b2234e63c",
+    14,
+    "the GPU result differs between passes in about one run in several (28 Nov, 32 and 256 passes): group or atomic order the program does not fix",
+)];
+
+pub(super) fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-struct Rng(u64);
+pub(super) struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
@@ -49,7 +64,7 @@ impl Rng {
 
 /// What a buffer slot is made as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Buf {
+pub(super) enum Buf {
     Raw,
     /// DXGI format, GFX10 buffer format, element bytes.
     Typed(u32, u32, u32),
@@ -60,33 +75,33 @@ enum Buf {
 }
 
 /// Texture sides: TEX * TEX * 16 bytes fills a region.
-const TEX: u32 = 128;
+pub(super) const TEX: u32 = 128;
 
 #[derive(Debug, Clone)]
-struct Slot {
+pub(super) struct Slot {
     /// Root parameter index and entry in its table.
-    root: u8,
-    entry: u32,
-    kind: ResourceType,
-    region: u64,
-    buf: Buf,
+    pub(super) root: u8,
+    pub(super) entry: u32,
+    pub(super) kind: ResourceType,
+    pub(super) region: u64,
+    pub(super) buf: Buf,
     /// The used-resource table's stride: a structured buffer's element bytes (as the stores
     /// of 0c028454b58543f0 to its 100-byte and 8-byte structures show).
-    stride: u32,
+    pub(super) stride: u32,
     /// The image type a texture slot is made as (`oracle::image::IMG_*`), from the dimension
     /// its instructions name.
-    tdim: u32,
+    pub(super) tdim: u32,
     /// A root descriptor (the buffer's address sits in two user SGPRs, no table entry).
-    view: bool,
+    pub(super) view: bool,
 }
 
 /// (width, height, depth or slices) of a texture slot: 256 x 256, or 128 x 128 x 4.
-fn tex_size(tdim: u32) -> (u32, u32, u32) {
+pub(super) fn tex_size(tdim: u32) -> (u32, u32, u32) {
     if tdim == oracle::image::IMG_2D { (TEX, TEX, 1) } else { (TEX / 2, TEX / 2, 4) }
 }
 
 /// The slots a program's root layout and used-resource table name.
-fn slots(p: &NativeProgram) -> Result<Vec<Slot>, String> {
+pub(super) fn slots(p: &NativeProgram) -> Result<Vec<Slot>, String> {
     let mut out: Vec<Slot> = Vec::new();
     // Root constants the used table lists are user SGPRs already; immediate samplers are the
     // program's own literals.
@@ -122,13 +137,13 @@ fn slots(p: &NativeProgram) -> Result<Vec<Slot>, String> {
     Ok(out)
 }
 
-fn base_of(s: &Slot) -> u64 {
+pub(super) fn base_of(s: &Slot) -> u64 {
     POOL_VA + s.region * REGION
 }
 
 /// A console buffer descriptor (V#, RDNA2 ISA 8.1.5) for a slot: base, stride, records, then
 /// word 3 with the channel selects x y z w, the format and OOB_SELECT (1 structured, 3 raw).
-fn vsharp(s: &Slot) -> [u32; 4] {
+pub(super) fn vsharp(s: &Slot) -> [u32; 4] {
     let base = base_of(s);
     let sel = 4 | 5 << 3 | 6 << 6 | 7 << 9;
     let (stride, records, format, oob) = match s.buf {
@@ -141,7 +156,7 @@ fn vsharp(s: &Slot) -> [u32; 4] {
 }
 
 /// What the interpreter's first run says each slot is.
-fn learn(slots: &mut [Slot], uses: &std::collections::BTreeSet<(u64, &'static str)>, channels: &std::collections::BTreeMap<u64, u32>) {
+pub(super) fn learn(slots: &mut [Slot], uses: &std::collections::BTreeSet<(u64, &'static str)>, channels: &std::collections::BTreeMap<u64, u32>) {
     for s in slots.iter_mut().filter(|s| matches!(s.buf, Buf::Texture(..))) {
         let names: Vec<&str> = uses.iter().filter(|u| u.0 == base_of(s)).map(|u| u.1).collect();
         s.tdim = if names.contains(&"dim3d") {
@@ -192,7 +207,7 @@ fn learn(slots: &mut [Slot], uses: &std::collections::BTreeSet<(u64, &'static st
 }
 
 /// The interpreter's view of title memory and the user SGPRs for `slots`.
-fn console_memory(p: &NativeProgram, slots: &[Slot], pool: &[u8], cb: &[u32]) -> Result<(oracle::FlatMemory, Vec<u32>), String> {
+pub(super) fn console_memory(p: &NativeProgram, slots: &[Slot], pool: &[u8], cb: &[u32]) -> Result<(oracle::FlatMemory, Vec<u32>), String> {
     let mut m = oracle::FlatMemory::new();
     m.put(POOL_VA, pool);
     let mut user = vec![0u32; 40];
@@ -209,8 +224,9 @@ fn console_memory(p: &NativeProgram, slots: &[Slot], pool: &[u8], cb: &[u32]) ->
         }
         m.put_u32s(t + 32 * u64::from(s.entry), &entry);
     }
-    let StageIo::Cs(cs) = &p.io else { return Err("not compute".into()) };
-    let _ = cs;
+    if !matches!(p.io, StageIo::Cs(_) | StageIo::Ps { .. }) {
+        return Err("not compute or pixel".into());
+    }
     let mut ci = 0;
     for l in &p.layout {
         match l.root {
@@ -255,13 +271,13 @@ fn console_memory(p: &NativeProgram, slots: &[Slot], pool: &[u8], cb: &[u32]) ->
 }
 
 /// A pool shown to the title at POOL_VA.
-struct Pool {
-    mem: Alias,
+pub(super) struct Pool {
+    pub(super) mem: Alias,
     _info: PoolInfo,
 }
 
 impl Pool {
-    fn new(t: &Title<Metal>, bytes: &[u8]) -> Pool {
+    pub(super) fn new(t: &Title<Metal>, bytes: &[u8]) -> Pool {
         let len = (REGION * REGIONS) as usize;
         let mem = Alias::new(len).unwrap();
         let info = PoolInfo { id: 7, base: mem.primary as usize, len, memory_entry: None };
@@ -272,14 +288,14 @@ impl Pool {
         m.mapped(POOL_VA as usize, len, &info, 0);
         Pool { mem, _info: info }
     }
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         // SAFETY: read after the fence wait.
         unsafe { std::slice::from_raw_parts(self.mem.primary, (REGION * REGIONS) as usize).to_vec() }
     }
 }
 
 /// The inputs of a seed: the pool's bytes and the root constants.
-fn inputs(seed: u64) -> (Vec<u8>, Vec<u32>) {
+pub(super) fn inputs(seed: u64) -> (Vec<u8>, Vec<u32>) {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let len = (REGION * REGIONS) as usize;
     let mut pool = vec![0u8; len];
@@ -357,6 +373,16 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
         Err(e) => return ("HARNESS".into(), e.to_string()),
     };
     let groups = if cs.threads[1] > 1 { [2, 2, 1] } else { [4, 1, 1] };
+    if env("VICTORY_ORACLE_DISASM").is_some() {
+        for d in &program.insts {
+            if env("VICTORY_ORACLE_DISASM").as_deref() == Some("full") {
+                eprintln!("  {:#06x} {} {:?}", d.inst.offset, d.name, d.fields);
+            } else {
+                eprintln!("  {:#06x} {}", d.inst.offset, d.name);
+            }
+        }
+        eprintln!("  threads {:?} groups {groups:?} lds {} vgprs {}", cs.threads, cs.rsrc2, p.vgprs);
+    }
     // The program's own float mode where the container gives it.
     let mode = oracle::container_mode(container).unwrap_or(oracle::Mode::CONSOLE);
     let dispatch = |user: Vec<u32>| oracle::Dispatch {
@@ -379,7 +405,7 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
         }
     }
     // First run: learn how each buffer is used.
-    let limits = oracle::Limits { steps: env("VICTORY_ORACLE_STEPS").and_then(|v| v.parse().ok()).unwrap_or(5_000_000) };
+    let limits = oracle::Limits { steps: env("VICTORY_ORACLE_STEPS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_STEPS) };
     {
         let (mut m, user) = match console_memory(&p, &slots, &pool_bytes, &cb) {
             Ok(x) => x,
@@ -423,9 +449,34 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
         }
     }
     let (mut want, outcome) = console.expect("ran");
+    // A program that reads LDS before any instruction wrote it has no console result to match:
+    // the interpreter's zero is a choice, the hardware's is whatever the last group left.
+    if outcome.lds_undefined {
+        return ("UNDEFINED".into(), "the program reads LDS no instruction wrote: undefined on the console, whatever the threadgroup memory held on the GPU".into());
+    }
     // The GPU.
+    let digest = std::cell::Cell::new(0u64);
+    let status = std::cell::Cell::new(0u8);
+    let mut pass = |poison: Option<u32>| -> (String, String) {
+    digest.set(0);
+    status.set(0);
     let Some(mut t) = title() else { return ("HARNESS".into(), "no Metal Shader Converter".into()) };
     crate::native::capture::replaying();
+    // The GPU's copy of everything the console run never reads or writes (regions no slot names,
+    // the unused descriptor records) holds the poison word instead of zeros.
+    let pool_bytes = {
+        let mut b = pool_bytes.clone();
+        if let Some(w) = poison {
+            let used: std::collections::BTreeSet<u64> = slots.iter().map(|s| s.region).collect();
+            for r in (0..REGIONS).filter(|r| !used.contains(r)) {
+                let at = (r * REGION) as usize;
+                for c in b[at..at + REGION as usize].chunks_mut(4) {
+                    c.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        b
+    };
     let pool = Pool::new(&t, &pool_bytes);
     // Each root table its own 128 entries of one heap.
     let roots: std::collections::BTreeSet<u8> = slots.iter().filter(|s| !s.view).map(|s| s.root).chain(p.layout.iter().filter(|l| l.root == RootType::Table).map(|l| l.slot)).collect();
@@ -439,7 +490,7 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
     }
     let first = |root: u8| spans[&root];
     let n = next as usize + 8;
-    let records = vec![0u32; 8 * n];
+    let records = vec![poison.unwrap_or(0); 8 * n];
     let start = records.as_ptr() as u64;
     let heap = match t.host.heap(HeapKind::Resource, start, n) {
         Ok(h) => h,
@@ -625,9 +676,46 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
             ));
         }
     }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for s in &slots {
+        let at = (s.region * REGION) as usize;
+        for b in &got[at..at + REGION as usize] {
+            h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    digest.set(h);
     let stores = outcome.log.stores.len();
-    let race = racy.map(|r| format!("; RACE: {r}")).unwrap_or_default();
-    if differing.is_empty() {
+    // Slots that differ only in the order of their records (the stride, or the element size):
+    // atomic slot reservation, appends. Same multiset in every differing slot is not a difference.
+    let mut unordered = !differing.is_empty();
+    for s in &slots {
+        let w = want.get_u32s(base_of(s), (REGION / 4) as usize);
+        let g = gpu.get_u32s(base_of(s), (REGION / 4) as usize);
+        if w == g {
+            continue;
+        }
+        let rec = match s.buf {
+            Buf::Structured(st) => st as usize,
+            Buf::Texture(_, _, bytes) => bytes as usize,
+            Buf::Typed(_, _, e) => e as usize,
+            _ => 4,
+        }
+        .max(4);
+        let bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (wb, gb) = (bytes(&w), bytes(&g));
+        let n = wb.len() / rec * rec;
+        fn sorted(b: &[u8], n: usize, rec: usize) -> Vec<&[u8]> {
+            let mut r: Vec<&[u8]> = b[..n].chunks_exact(rec).collect();
+            r.sort_unstable();
+            r
+        }
+        unordered &= wb[n..] == gb[n..] && sorted(&wb, n, rec) == sorted(&gb, n, rec);
+    }
+    status.set(if differing.is_empty() { 0 } else if unordered { 1 } else { 2 });
+    let race = racy.clone().map(|r| format!("; RACE: {r}")).unwrap_or_default();
+    if unordered {
+        ("MATCH-UNORDERED".into(), format!("every differing slot holds the console's records as a multiset; {}", coverage(&program, &outcome)))
+    } else if differing.is_empty() {
         ("MATCH".into(), format!("{stores} stores, {} steps, {}{race}", outcome.steps, coverage(&program, &outcome)))
     } else {
         let verdict = if all_contended {
@@ -643,6 +731,43 @@ fn run_one(container: &[u8], mode: &str, seed: u64, score_only: bool) -> (String
         };
         (verdict.into(), format!("{}; {}{race}", differing.join("; "), coverage(&program, &outcome)))
     }
+    };
+    // The GPU runs `VICTORY_ORACLE_PASSES` times (default 32) from the same inputs, half with the
+    // unused memory zeroed and half with it poisoned (`VICTORY_ORACLE_POISON`, hex, default
+    // deadbeef). Same bytes every time: the verdict of the first pass. Bytes that differ between
+    // passes of the same poison: RACE (group or atomic order, not fixed by the program). Bytes
+    // that are constant per poison word but differ between words: HARNESS (the shader reads
+    // memory the harness leaves undefined).
+    let passes: usize = env("VICTORY_ORACLE_PASSES").and_then(|v| v.parse().ok()).unwrap_or(32).max(1);
+    let word: u32 = env("VICTORY_ORACLE_POISON").and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0xDEAD_BEEF);
+    let mut first = pass(None);
+    if first.0 == "MISMATCH-RACE" {
+        // The console itself stored different values to one dword from different lanes.
+        first.0 = "RACE".into();
+    }
+    if passes == 1 || !first.0.starts_with("MISMATCH") && !first.0.starts_with("MATCH") && first.0 != "RACE" {
+        return first;
+    }
+    let mut seen = vec![(None, digest.get())];
+    let mut worst = status.get();
+    for k in 1..passes {
+        let poison = if k >= passes / 2 { Some(word) } else { None };
+        pass(poison);
+        worst = worst.max(status.get());
+        seen.push((poison, digest.get()));
+    }
+    let distinct = |poison: Option<u32>| -> std::collections::BTreeSet<u64> { seen.iter().filter(|s| s.0 == poison).map(|s| s.1).collect() };
+    let (plain, poisoned) = (distinct(None), distinct(Some(word)));
+    let all: std::collections::BTreeSet<u64> = plain.union(&poisoned).copied().collect();
+    if all.len() == 1 {
+        first
+    } else if worst <= 1 {
+        ("MATCH-UNORDERED".into(), "the GPU's order differs between passes; every pass holds the console's records as a multiset".into())
+    } else if plain.len() > 1 || poisoned.len() > 1 {
+        ("RACE".into(), "the GPU left different results in passes of the same inputs, with the same unused memory: group or atomic order, not fixed by the program".into())
+    } else {
+        ("HARNESS".into(), format!("the GPU result follows the poison word {word:#x} of the unused memory: the shader reads memory the harness leaves undefined"))
+    }
 }
 
 /// "covered n/m instructions" of the console run, and the first offsets it never reached.
@@ -652,7 +777,7 @@ fn coverage(p: &oracle::Program, o: &oracle::Outcome) -> String {
 }
 
 /// D3D view words for a buffer: (DXGI format, stride, element count, flags).
-fn view_words(b: Buf) -> (u32, u32, u32, u32) {
+pub(super) fn view_words(b: Buf) -> (u32, u32, u32, u32) {
     match b {
         // R32_TYPELESS, raw.
         Buf::Raw | Buf::Constant => (39, 0, (REGION / 4) as u32, 1),
@@ -699,7 +824,7 @@ fn oracle_corpus() {
         // Inputs shaped by the program: of 48 seeds, the three whose console run stores the most
         // (then runs longest); the data kinds cycle with the seed (zeros, halves, floats, bytes).
         let seeds = fixed.clone().unwrap_or_else(|| {
-            let tries: u64 = env("VICTORY_ORACLE_SCORE_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(96);
+            let tries: u64 = env("VICTORY_ORACLE_SCORE_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SCORE_SEEDS);
             // Each seed's stores and covered instructions; then, greedily, the seed adding the
             // most instructions not yet covered (ties: more stores), so different paths of the
             // program each get a seed.
@@ -713,7 +838,7 @@ fn oracle_corpus() {
                     Some((stores.parse().ok()?, pcs.split(',').filter_map(|p| p.parse().ok()).collect(), seed))
                 })
                 .collect();
-            let keep: usize = env("VICTORY_ORACLE_GPU_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(3);
+            let keep: usize = env("VICTORY_ORACLE_GPU_SEEDS").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_GPU_SEEDS);
             let mut covered = std::collections::BTreeSet::new();
             let mut v: Vec<u64> = Vec::new();
             for _ in 0..keep {
@@ -740,6 +865,11 @@ fn oracle_corpus() {
                     let m = e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string()));
                     ("HARNESS".into(), format!("panic: {}", m.unwrap_or_default()))
                 });
+                // Races too rare for the passes to show every time: marked, so the verdict is the same on every run.
+                let (verdict, detail) = match KNOWN_RARE_RACES.iter().find(|r| r.0 == hash && r.1 == seed) {
+                    Some(r) if verdict.starts_with("MATCH") || verdict == "RACE" => ("RACE".to_string(), format!("known rare race: {}", r.2)),
+                    _ => (verdict, detail),
+                };
                 let line = format!("{hash}\t{mode}\t{seed}\t{verdict}\t{}", detail.replace(['\t', '\n'], " "));
                 println!("{line}");
                 writeln!(f, "{line}").unwrap();

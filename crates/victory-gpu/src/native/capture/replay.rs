@@ -693,7 +693,7 @@ pub fn replay(dir: &Path, opts: &Options) -> Result<Outcome, String> {
     };
     let mut oracle_seen = 0usize;
     // `--oracle-extract`: each pipeline's program, and the programs still to take.
-    let pipe_hash: Vec<Option<String>> = frame.pipes.iter().map(|p| p.stages.iter().find(|s| s.stage == "compute").map(|s| s.hash.chars().take(16).collect())).collect();
+    let pipe_hash: Vec<Option<String>> = frame.pipes.iter().map(|p| p.stages.iter().find(|s| s.stage == "compute" || s.stage == "pixel").map(|s| s.hash.chars().take(16).collect())).collect();
     let mut to_take: std::collections::BTreeSet<String> = opts.extract.as_ref().map(|e| e.0.iter().cloned().collect()).unwrap_or_default();
     let mut taken_rows: Vec<String> = Vec::new();
     if let Some(tg) = &opts.oracle {
@@ -941,7 +941,7 @@ pub fn replay(dir: &Path, opts: &Options) -> Result<Outcome, String> {
                     let mut here: std::collections::BTreeSet<String> = Default::default();
                     for (li, l) in lists.iter().enumerate() {
                         for (ci, c) in l.iter().enumerate() {
-                            if let CmdRec::Dispatch { pipe, .. } | CmdRec::Refused { pipe, .. } = c
+                            if let CmdRec::Dispatch { pipe, .. } | CmdRec::Refused { pipe, .. } | CmdRec::Draw { pipe, .. } = c
                                 && let Some(Some(h)) = pipe_hash.get(*pipe as usize)
                                 && to_take.contains(h)
                                 && here.insert(h.clone())
@@ -949,6 +949,11 @@ pub fn replay(dir: &Path, opts: &Options) -> Result<Outcome, String> {
                                 cuts.push((li, ci, h.clone()));
                             }
                         }
+                    }
+                    if std::env::var_os("VICTORY_EXTRACT_DEBUG").is_some() {
+                        let draws = lists.iter().flatten().filter(|c| matches!(c, CmdRec::Draw { .. })).count();
+                        let disp = lists.iter().flatten().filter(|c| matches!(c, CmdRec::Dispatch { .. })).count();
+                        eprintln!("extract: execution {index}: {} lists, {draws} draws, {disp} dispatches, {} to take, {} cuts", lists.len(), to_take.len(), cuts.len());
                     }
                     if !cuts.is_empty() {
                         let q = match st.queues.get(queue) {
@@ -983,7 +988,7 @@ pub fn replay(dir: &Path, opts: &Options) -> Result<Outcome, String> {
                         for (li, ci, h) in &cuts {
                             segment(&mut t, &mut st, cursor, (*li, *ci))?;
                             let cmd = lists[*li][*ci].clone();
-                            let (CmdRec::Dispatch { pipe, .. } | CmdRec::Refused { pipe, .. }) = &cmd else { unreachable!() };
+                            let (CmdRec::Dispatch { pipe, .. } | CmdRec::Refused { pipe, .. } | CmdRec::Draw { pipe, .. }) = &cmd else { unreachable!() };
                             let alias = st.heap_alias.clone();
                             let row = match super::snapshot::take(&mut t, &table, &alias, &cmd, &frame.pipes[*pipe as usize], &containers, h, 1) {
                                 Ok(snap) => {

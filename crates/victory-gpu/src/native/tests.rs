@@ -25,6 +25,9 @@ mod oracle_hook;
 #[path = "oracle_corpus_tests.rs"]
 mod oracle_corpus_tests;
 #[cfg(target_os = "macos")]
+#[path = "oracle_pixel_tests.rs"]
+mod oracle_pixel_tests;
+#[cfg(target_os = "macos")]
 #[path = "oracle_snapshot_tests.rs"]
 mod oracle_snapshot_tests;
 #[cfg(target_os = "macos")]

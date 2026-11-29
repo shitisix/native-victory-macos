@@ -2698,6 +2698,47 @@ fn a_ballot_counted_loop_in_one_console_wave_of_two_runs_in_lockstep() {
     }
 }
 
+/// The loop of [`a_ballot_counted_loop_in_one_console_wave_of_two_runs_in_lockstep`], then every
+/// lane of the second console wave adds 1 to an LDS counter and keeps the old value it gets
+/// (`ds_add_rtn_u32`, the defrag heap's append slots). The console hands the slots out in lane
+/// order, the host in whatever order its two host waves reach the atomic: it was refused for
+/// that ("an LDS atomic returning its old value"), but the language orders no threads there, so
+/// the 64 lanes must hold 64 different consecutive values, in any order.
+#[test]
+fn an_lds_atomic_returning_its_old_value_hands_every_lane_of_the_wave_its_own_slot() {
+    let mut w = vec![0x7E04_0280]; // v_mov_b32 v2, 0
+    w.extend(SECOND_WAVE_ONLY);
+    w.extend([
+        skip_execz(10),
+        0xBE86_03A0, // s_mov_b32 s6, 32
+        0x7D86_0806, // v_cmp_le_u32 vcc, s6, v4
+        0x8006_8806, // s_add_u32 s6, s6, 8
+        0xBE80_106A, // s_bcnt1_i32_b64 s0, vcc
+        branch_scc1(0xFFFC), // back to the v_cmp
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E10_0281, // v_mov_b32 v8, 1
+        0xD880_0000, 0x0200_0809, // ds_add_rtn_u32 v2, v9, v8
+        S_WAITCNT_LGKM,
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        V_LSHLREV_V1_2_V0,
+    ]);
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let rsrc2 = 1 << 15;
+    assert_eq!(
+        try_translate_wave(&w, 5, rsrc2, 128, true, shaders::options()).err().map(|e| e.to_string()),
+        None
+    );
+    let got = run_io(&w, rsrc2, 128, 0);
+    if got.is_empty() {
+        return;
+    }
+    let mut slots: Vec<u32> = got[64..].to_vec();
+    slots.sort_unstable();
+    for pair in slots.windows(2) {
+        assert_eq!(pair[1], pair[0] + 1, "slots {slots:?}");
+    }
+}
 /// [`a_ballot_counted_loop_in_one_console_wave_of_two_runs_in_lockstep`] whose lanes then share
 /// LDS across the halves with no barrier (the console runs its wave in lockstep): lane l writes
 /// 72 + l at dword l and reads dword 63 - l, the other half's. Every lane of the second console
