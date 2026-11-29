@@ -24,15 +24,17 @@ pub mod exec;
 pub mod float;
 pub mod group;
 pub mod image;
+pub mod interval;
 pub mod mem;
 pub mod memory;
+pub mod pixel;
 pub mod valu;
 pub mod wave;
 
 pub use exec::{CODE_BASE, Program, Stop};
-pub use float::Mode;
+pub use float::{Mode, set_bias, take_near, take_near_dw};
 pub use group::{Dispatch, Limits, Outcome, Ran, Schedule, first_difference, races, run};
-pub use image::{Images, LinearImages, NoImages, Tsharp};
+pub use image::{Images, set_f16_unrounded, LinearImages, NoImages, Tsharp};
 pub use memory::{FlatMemory, Memory, Store, StoreKind, StoreLog};
 
 /// The flat address space's LDS and scratch apertures (`src_shared_base` and

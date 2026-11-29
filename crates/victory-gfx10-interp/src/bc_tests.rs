@@ -1,5 +1,8 @@
-//! BC and RGB9E5 texels against known blocks. Expected values: Pillow (BC1-BC5, BC7: 8-bit) and
-//! Metal on Apple GPUs (BC6H: half floats), over blocks of random bytes (BC7: one per mode).
+//! BC and RGB9E5 texels against known blocks. Expected values: Pillow (BC7: 8-bit) and Metal on
+//! Apple GPUs (BC6H: half floats), over blocks of random bytes (BC7: one per mode); BC1-BC5
+//! unorm: an exact-rational model of the D3D11 functional spec / Khronos Data Format Spec
+//! formulas (bundles/gen_bc_vec.py), rounded to 8 bits only for display: the earlier Pillow
+//! vectors truncated the interpolants, which the spec does not.
 
 use crate::bc::{bc_format, rgb9e5};
 
@@ -20,10 +23,10 @@ fn check(format: u32, h: &str, expect: &[[u8; 4]; 16]) {
 #[test]
 fn bc1_four_colour() {
     check(169, "a54dca182530bb1d", &[
-        [24, 24, 82, 255], [24, 24, 82, 255], [57, 129, 54, 255], [74, 182, 41, 255],
-        [74, 182, 41, 255], [74, 182, 41, 255], [40, 76, 68, 255], [74, 182, 41, 255],
-        [40, 76, 68, 255], [57, 129, 54, 255], [40, 76, 68, 255], [57, 129, 54, 255],
-        [24, 24, 82, 255], [40, 76, 68, 255], [24, 24, 82, 255], [74, 182, 41, 255],
+        [24, 24, 82, 255], [24, 24, 82, 255], [57, 129, 55, 255], [74, 182, 41, 255],
+        [74, 182, 41, 255], [74, 182, 41, 255], [41, 77, 68, 255], [74, 182, 41, 255],
+        [41, 77, 68, 255], [57, 129, 55, 255], [41, 77, 68, 255], [57, 129, 55, 255],
+        [24, 24, 82, 255], [41, 77, 68, 255], [24, 24, 82, 255], [74, 182, 41, 255],
     ]);
 }
 
@@ -40,50 +43,50 @@ fn bc1_three_colour() {
 #[test]
 fn bc2_explicit_alpha() {
     check(171, "de76cce5723ff1944fc3664c72b7d96e", &[
-        [156, 117, 98, 238], [198, 105, 123, 221], [115, 129, 73, 102], [74, 142, 49, 119],
-        [115, 129, 73, 204], [74, 142, 49, 204], [115, 129, 73, 85], [156, 117, 98, 238],
-        [74, 142, 49, 34], [156, 117, 98, 119], [74, 142, 49, 255], [115, 129, 73, 51],
-        [156, 117, 98, 17], [115, 129, 73, 255], [156, 117, 98, 68], [74, 142, 49, 153],
+        [157, 117, 98, 238], [198, 105, 123, 221], [115, 130, 74, 102], [74, 142, 49, 119],
+        [115, 130, 74, 204], [74, 142, 49, 204], [115, 130, 74, 85], [157, 117, 98, 238],
+        [74, 142, 49, 34], [157, 117, 98, 119], [74, 142, 49, 255], [115, 130, 74, 51],
+        [157, 117, 98, 17], [115, 130, 74, 255], [157, 117, 98, 68], [74, 142, 49, 153],
     ]);
 }
 
 #[test]
 fn bc3_eight_alpha() {
     check(173, "4f41e3e3277b59822dde0ac5d6610dbf", &[
-        [214, 186, 98, 75], [198, 162, 82, 73], [198, 162, 82, 67], [206, 174, 90, 65],
-        [198, 162, 82, 69], [222, 199, 107, 67], [214, 186, 98, 65], [198, 162, 82, 65],
+        [214, 187, 99, 75], [198, 162, 82, 73], [198, 162, 82, 67], [206, 174, 90, 65],
+        [198, 162, 82, 69], [222, 199, 107, 67], [214, 187, 99, 65], [198, 162, 82, 65],
         [198, 162, 82, 75], [206, 174, 90, 67], [222, 199, 107, 71], [222, 199, 107, 73],
-        [206, 174, 90, 71], [206, 174, 90, 73], [206, 174, 90, 79], [214, 186, 98, 73],
+        [206, 174, 90, 71], [206, 174, 90, 73], [206, 174, 90, 79], [214, 187, 99, 73],
     ]);
 }
 
 #[test]
 fn bc3_six_alpha() {
     check(173, "498f20226dbbca03fa2756f558f450c1", &[
-        [33, 255, 214, 73], [104, 226, 203, 115], [247, 170, 181, 73], [247, 170, 181, 143],
-        [33, 255, 214, 87], [247, 170, 181, 87], [175, 198, 192, 101], [175, 198, 192, 101],
+        [33, 255, 214, 73], [104, 227, 203, 115], [247, 170, 181, 73], [247, 170, 181, 143],
+        [33, 255, 214, 87], [247, 170, 181, 87], [176, 198, 192, 101], [176, 198, 192, 101],
         [33, 255, 214, 101], [33, 255, 214, 255], [247, 170, 181, 87], [247, 170, 181, 129],
-        [247, 170, 181, 115], [33, 255, 214, 255], [33, 255, 214, 73], [175, 198, 192, 73],
+        [247, 170, 181, 115], [33, 255, 214, 255], [33, 255, 214, 73], [176, 198, 192, 73],
     ]);
 }
 
 #[test]
 fn bc4_unorm() {
     check(175, "b938178303422e88", &[
-        [74, 0, 0, 255], [166, 0, 0, 255], [129, 0, 0, 255], [56, 0, 0, 255],
+        [74, 0, 0, 255], [167, 0, 0, 255], [130, 0, 0, 255], [56, 0, 0, 255],
         [185, 0, 0, 255], [74, 0, 0, 255], [185, 0, 0, 255], [185, 0, 0, 255],
-        [166, 0, 0, 255], [185, 0, 0, 255], [56, 0, 0, 255], [74, 0, 0, 255],
-        [166, 0, 0, 255], [185, 0, 0, 255], [166, 0, 0, 255], [129, 0, 0, 255],
+        [167, 0, 0, 255], [185, 0, 0, 255], [56, 0, 0, 255], [74, 0, 0, 255],
+        [167, 0, 0, 255], [185, 0, 0, 255], [167, 0, 0, 255], [130, 0, 0, 255],
     ]);
 }
 
 #[test]
 fn bc5_unorm() {
     check(177, "790b84fd8323df0e713abc77bee1ae21", &[
-        [73, 89, 0, 255], [121, 65, 0, 255], [42, 73, 0, 255], [42, 97, 0, 255],
-        [26, 65, 0, 255], [26, 89, 0, 255], [121, 65, 0, 255], [73, 81, 0, 255],
-        [89, 58, 0, 255], [73, 89, 0, 255], [73, 97, 0, 255], [26, 65, 0, 255],
-        [58, 105, 0, 255], [58, 97, 0, 255], [89, 113, 0, 255], [121, 58, 0, 255],
+        [74, 89, 0, 255], [121, 66, 0, 255], [42, 74, 0, 255], [42, 97, 0, 255],
+        [27, 66, 0, 255], [27, 89, 0, 255], [121, 66, 0, 255], [74, 82, 0, 255],
+        [90, 58, 0, 255], [74, 89, 0, 255], [74, 97, 0, 255], [27, 66, 0, 255],
+        [58, 105, 0, 255], [58, 97, 0, 255], [90, 113, 0, 255], [121, 58, 0, 255],
     ]);
 }
 
@@ -380,4 +383,68 @@ fn bc_images_address_blocks() {
     assert_eq!(LinearImages.texel(&t, 4 / 4, 4 / 4, 0, 0), Ok(0x1000 + 3 * 8));
     let raw = block("1084108400000000");
     assert_eq!(decode_raw(169, &raw, 5, 4).unwrap()[3], 1f32.to_bits());
+}
+
+fn texel(format: u32, h: &str, x: usize, y: usize) -> [f32; 4] {
+    bc_format(format).unwrap().texel(&block(h), x, y).map(f)
+}
+fn srgb(c: f64) -> f32 {
+    (if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }) as f32
+}
+// BC4/BC5 palette entries are exact fractions of the endpoints (Khronos DFS "BC4", D3D11
+// functional spec): no rounding to 8 bits. r0 = 255 > r1 = 0 gives 6/7 and 5/7 at indices 2, 3.
+#[test]
+fn bc4_unorm_palette_is_exact() {
+    let b = "ff0088c6fa000000";
+    let v: Vec<f32> = (0..4).map(|x| texel(175, b, x, 0)[0]).collect();
+    assert_eq!(v, [1.0, 0.0, (6.0f64 / 7.0) as f32, (5.0f64 / 7.0) as f32]);
+}
+// r0 <= r1: four interpolants at k/5 steps, indices 6 and 7 are exactly 0 and 1.
+#[test]
+fn bc4_unorm_six_interpolants() {
+    let b = "00ff88c6fa000000";
+    let v: Vec<f32> = (0..8).map(|i| texel(175, b, i % 4, i / 4)[0]).collect();
+    let e = [0.0, 1.0, 0.2, 0.4, 0.6, 0.8, 0.0, 1.0].map(|x: f64| x as f32);
+    assert_eq!(v, e);
+}
+#[test]
+fn bc5_unorm_channels_are_exact() {
+    // red block ff00 (indices 0..7), green block 00ff (indices 0..7)
+    let b = "ff0088c6fa00000000ff88c6fa000000";
+    let t = texel(177, b, 2, 0);
+    assert_eq!(t, [(6.0f64 / 7.0) as f32, 0.2, 0.0, 1.0]);
+}
+// BC1 three-colour mode: index 2 is the exact midpoint, index 3 transparent black.
+#[test]
+fn bc1_three_colour_punch_through() {
+    let b = "000000f80e000000"; // c0 = 0 <= c1 = pure red; texel 0 idx 2, texel 1 idx 3
+    assert_eq!(texel(169, b, 0, 0), [0.5, 0.0, 0.0, 1.0]);
+    assert_eq!(texel(169, b, 1, 0), [0.0, 0.0, 0.0, 0.0]);
+    // equal endpoints are also three-colour
+    assert_eq!(texel(169, "00f800f80c000000", 1, 0), [0.0; 4]);
+}
+// sRGB: the exact transfer function applies to the decoded colour (also interpolants, in
+// encoded space), never to alpha. BC3 sRGB (format 174) is a plain BC3 decode otherwise.
+#[test]
+fn bc3_srgb_decodes() {
+    // alpha endpoints 128, 128; colour c0 = c1 = 0x8410 (132, 130, 132 after expansion)
+    let b = "8080000000000000" .to_string() + "1084108400000000";
+    let t = texel(174, &b, 1, 2);
+    assert_eq!(t, [srgb(132.0 / 255.0), srgb(130.0 / 255.0), srgb(132.0 / 255.0), 128.0 / 255.0]);
+    assert_ne!(t[3], 0.0);
+    assert_eq!(texel(173, &b, 1, 2)[0], 132.0 / 255.0);
+}
+#[test]
+fn bc1_srgb_interpolant_is_converted_after_interpolation() {
+    // c0 = red 255, c1 = black, every index 2: encoded 2/3 exactly (not 170/255)
+    let t = texel(170, "00f80000aaaaaaaa", 0, 0);
+    assert_eq!(t, [srgb(2.0 / 3.0), 0.0, 0.0, 1.0]);
+}
+#[test]
+fn bc2_srgb_alpha_is_not_converted() {
+    // alpha nibbles 15 and 8 for texels 0 and 1; colour c0 = c1 = 0x8410
+    let b = "8f000000000000001084108400000000";
+    assert_eq!(texel(172, b, 0, 0)[3], 1.0);
+    assert_eq!(texel(172, b, 1, 0)[3], (8.0f64 / 15.0) as f32);
+    assert_eq!(texel(172, b, 0, 0)[0], srgb(132.0 / 255.0));
 }

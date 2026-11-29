@@ -82,6 +82,8 @@ pub struct Wave {
     pub scct: bool,
     /// Instructions executed, against [`crate::Limits::steps`].
     pub steps: u64,
+    /// Lanes that decided a compare of two near-equal approximate values (`float::note_compare`).
+    pub near: u64,
 }
 
 impl Wave {
@@ -99,6 +101,7 @@ impl Wave {
             st: [false; 128],
             scct: false,
             steps: 0,
+            near: 0,
         }
     }
 

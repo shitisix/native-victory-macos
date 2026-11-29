@@ -53,22 +53,23 @@ impl Bc {
         let n = block.len().min(16);
         b[..n].copy_from_slice(&block[..n]);
         let i = y * 4 + x;
-        let f = |v: u8| (f32::from(v) / 255.0).to_bits();
-        let color = |c: [u8; 4], srgb: bool| -> [u32; 4] {
-            let ch = |v: u8| if srgb { srgb_to_linear(v) } else { f(v) };
-            [ch(c[0]), ch(c[1]), ch(c[2]), f(c[3])]
+        // Colour channels are exact (f32 of the rational value): the 8-bit endpoints are
+        // interpolated without rounding back to 8 bits, and sRGB colour (never alpha) goes
+        // through the exact transfer function after the decode.
+        let color = |c: [f64; 4], srgb: bool| -> [u32; 4] {
+            let ch = |v: f64| if srgb { srgb_to_linear_f(v) } else { (v as f32).to_bits() };
+            [ch(c[0]), ch(c[1]), ch(c[2]), (c[3] as f32).to_bits()]
         };
         match self.kind {
             1 => color(bc1(&b[..8], false)[i], self.srgb),
             2 => {
                 let mut c = bc1(&b[8..16], true)[i];
-                let a = b[i / 2] >> (4 * (i % 2)) & 15;
-                c[3] = a * 17;
+                c[3] = f64::from(b[i / 2] >> (4 * (i % 2)) & 15) / 15.0;
                 color(c, self.srgb)
             }
             3 => {
                 let mut c = bc1(&b[8..16], true)[i];
-                c[3] = alpha_block(&b[..8])[i];
+                c[3] = alpha_block(&b[..8], false)[i];
                 color(c, self.srgb)
             }
             4 => single(&b[..8], self.signed, i),
@@ -78,13 +79,15 @@ impl Bc {
                 [r[0], g[0], 0, 1f32.to_bits()]
             }
             6 => bc6h(&b, self.signed)[i],
-            _ => color(bc7(&b)[i], self.srgb),
+            _ => color(bc7(&b)[i].map(|v| f64::from(v) / 255.0), self.srgb),
         }
     }
 }
-
 pub(crate) fn srgb_to_linear(v: u8) -> u32 {
-    let c = f64::from(v) / 255.0;
+    srgb_to_linear_f(f64::from(v) / 255.0)
+}
+/// The exact sRGB decoding (IEC 61966-2-1) of an encoded value in 0..=1.
+pub(crate) fn srgb_to_linear_f(c: f64) -> u32 {
     let l = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
     (l as f32).to_bits()
 }
@@ -94,16 +97,22 @@ fn expand565(c: u16) -> [u8; 3] {
     [(r << 3 | r >> 2) as u8, (g << 2 | g >> 4) as u8, (b << 3 | b >> 2) as u8]
 }
 
-/// The 16 texels of an 8-byte colour block. BC1's three-colour mode (`c0 <= c1`) has a
-/// transparent fourth colour; BC2 and BC3 colour blocks are always four-colour.
-fn bc1(b: &[u8], four: bool) -> [[u8; 4]; 16] {
+/// The 16 texels of an 8-byte colour block, channels in 0..=1. Endpoints are the 5:6:5 values
+/// replicated to 8 bits; the two interpolated colours are exact ((2a+b)/3), not truncated.
+/// BC1's three-colour mode (`c0 <= c1`) has a transparent black fourth colour (punch-through
+/// alpha); BC2 and BC3 colour blocks are always four-colour.
+fn bc1(b: &[u8], four: bool) -> [[f64; 4]; 16] {
     let (c0, c1) = (u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]]));
     let (e0, e1) = (expand565(c0), expand565(c1));
-    let mix = |wa: u32, wb: u32, d: u32| -> [u8; 4] {
-        let c: [u8; 3] = std::array::from_fn(|k| ((wa * u32::from(e0[k]) + wb * u32::from(e1[k])) / d) as u8);
-        [c[0], c[1], c[2], 255]
+    let mix = |wa: u32, wb: u32, d: u32| -> [f64; 4] {
+        let c: [f64; 3] = std::array::from_fn(|k| {
+            f64::from(wa * u32::from(e0[k]) + wb * u32::from(e1[k])) / f64::from(d * 255)
+        });
+        [c[0], c[1], c[2], 1.0]
     };
-    let mut pal = [[e0[0], e0[1], e0[2], 255], [e1[0], e1[1], e1[2], 255], [0; 4], [0; 4]];
+    let full = |e: [u8; 3]| [0, 1, 2].map(|k| f64::from(e[k]) / 255.0);
+    let (f0, f1) = (full(e0), full(e1));
+    let mut pal = [[f0[0], f0[1], f0[2], 1.0], [f1[0], f1[1], f1[2], 1.0], [0.0; 4], [0.0; 4]];
     if four || c0 > c1 {
         pal[2] = mix(2, 1, 3);
         pal[3] = mix(1, 2, 3);
@@ -113,55 +122,37 @@ fn bc1(b: &[u8], four: bool) -> [[u8; 4]; 16] {
     let bits = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
     std::array::from_fn(|i| pal[(bits >> (2 * i) & 3) as usize])
 }
-
-/// The 8-bit interpolated values of a BC3 alpha block (and BC4's red).
-fn alpha_block(b: &[u8]) -> [u8; 16] {
-    let (a0, a1) = (u32::from(b[0]), u32::from(b[1]));
-    let mut pal = [0u32; 8];
+/// The 16 values (0..=1) of an 8-byte BC3 alpha / BC4 block: the 8 palette entries are exact
+/// interpolations, not rounded to 8 bits. `signed` is BC4 snorm (-1..=1; -128 is -1).
+fn alpha_block(b: &[u8], signed: bool) -> [f64; 16] {
+    let (a0, a1, hi) = if signed {
+        let s = |x: u8| f64::from((x as i8).max(-127)) / 127.0;
+        (s(b[0]), s(b[1]), b[0] as i8 > b[1] as i8)
+    } else {
+        (f64::from(b[0]) / 255.0, f64::from(b[1]) / 255.0, b[0] > b[1])
+    };
+    let mut pal = [0f64; 8];
     pal[0] = a0;
     pal[1] = a1;
-    if a0 > a1 {
+    if hi {
         for k in 1..7 {
-            pal[k + 1] = ((7 - k as u32) * a0 + k as u32 * a1) / 7;
+            pal[k + 1] = ((7 - k) as f64 * a0 + k as f64 * a1) / 7.0;
         }
     } else {
         for k in 1..5 {
-            pal[k + 1] = ((5 - k as u32) * a0 + k as u32 * a1) / 5;
+            pal[k + 1] = ((5 - k) as f64 * a0 + k as f64 * a1) / 5.0;
         }
-        pal[6] = 0;
-        pal[7] = 255;
+        pal[6] = if signed { -1.0 } else { 0.0 };
+        pal[7] = 1.0;
     }
     let bits = b[2..8].iter().enumerate().fold(0u64, |acc, (i, &v)| acc | u64::from(v) << (8 * i));
-    std::array::from_fn(|i| pal[(bits >> (3 * i) & 7) as usize] as u8)
+    std::array::from_fn(|i| pal[(bits >> (3 * i) & 7) as usize])
 }
-
 /// One channel of BC4 or BC5 (the other channels of the caller's texel are set by it).
 fn single(b: &[u8], signed: bool, i: usize) -> [u32; 4] {
-    let v = if signed {
-        let s = |x: u8| f32::from((x as i8).max(-127)) / 127.0;
-        let (a0, a1) = (s(b[0]), s(b[1]));
-        let mut pal = [0f32; 8];
-        pal[0] = a0;
-        pal[1] = a1;
-        if b[0] as i8 > b[1] as i8 {
-            for k in 1..7 {
-                pal[k + 1] = ((7 - k) as f32 * a0 + k as f32 * a1) / 7.0;
-            }
-        } else {
-            for k in 1..5 {
-                pal[k + 1] = ((5 - k) as f32 * a0 + k as f32 * a1) / 5.0;
-            }
-            pal[6] = -1.0;
-            pal[7] = 1.0;
-        }
-        let bits = b[2..8].iter().enumerate().fold(0u64, |acc, (i, &v)| acc | u64::from(v) << (8 * i));
-        pal[(bits >> (3 * i) & 7) as usize]
-    } else {
-        f32::from(alpha_block(b)[i]) / 255.0
-    };
+    let v = alpha_block(b, signed)[i] as f32;
     [v.to_bits(), 0, 0, 1f32.to_bits()]
 }
-
 struct Bits {
     v: u128,
     at: u32,

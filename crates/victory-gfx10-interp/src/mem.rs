@@ -24,7 +24,7 @@ fn vreg(op: Option<Operand>) -> Option<(usize, usize)> {
 
 /// An atomic's new value from the old one and the operands ([ISA] 12.12 / 11: the atomic
 /// opcodes), 32 or 64 bits.
-fn atomic(op: &str, old: u64, src: u64, cmp: u64, wide: bool, m: Mode) -> Option<u64> {
+pub(crate) fn atomic(op: &str, old: u64, src: u64, cmp: u64, wide: bool, m: Mode) -> Option<u64> {
     let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
     let (o, s) = (old & mask, src & mask);
     let signed = |x: u64| if wide { x as i64 } else { i64::from(x as u32 as i32) };
@@ -60,6 +60,9 @@ fn lds_read(cx: &mut Ctx, addr: u32, n: usize) -> (u64, bool) {
         let a = addr as usize + i;
         // Out of range: zero ([ISA] 11.1 "LDS": reads outside the allocation return 0).
         let b = cx.lds.get(a).copied().unwrap_or(0);
+        if a < cx.lds.len() && !cx.lds_written.get(a).copied().unwrap_or(false) {
+            *cx.lds_undefined = true;
+        }
         x |= u64::from(b) << (8 * i);
     }
     for dw in addr / 4..(addr + n as u32).div_ceil(4) {
@@ -73,6 +76,9 @@ fn lds_write(cx: &mut Ctx, addr: u32, n: usize, x: u64, t: bool) {
         let a = addr as usize + i;
         if let Some(b) = cx.lds.get_mut(a) {
             *b = (x >> (8 * i)) as u8;
+            if let Some(w) = cx.lds_written.get_mut(a) {
+                *w = true;
+            }
         }
     }
     for dw in addr / 4..(addr + n as u32).div_ceil(4) {
@@ -329,7 +335,7 @@ pub fn ds(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
 
 // ---------------------------------------------------------------- memory
 
-fn mem_read(cx: &mut Ctx, pc: usize, addr: u64, n: usize) -> (u64, bool) {
+pub(crate) fn mem_read(cx: &mut Ctx, pc: usize, addr: u64, n: usize) -> (u64, bool) {
     let mut b = [0u8; 8];
     read_bytes(cx, pc, addr, &mut b[..n]);
     let t = (addr / 4..(addr + n as u64).div_ceil(4)).any(|d| cx.taint.contains(&d));
@@ -337,13 +343,15 @@ fn mem_read(cx: &mut Ctx, pc: usize, addr: u64, n: usize) -> (u64, bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mem_write(cx: &mut Ctx, w: &Wave, pc: usize, lane: usize, addr: u64, n: usize, x: u64, t: bool, kind: StoreKind) {
+pub(crate) fn mem_write(cx: &mut Ctx, w: &Wave, pc: usize, lane: usize, addr: u64, n: usize, x: u64, t: bool, kind: StoreKind) {
     let bytes = x.to_le_bytes()[..n].to_vec();
     if cx.mem.write(addr, &bytes).is_err() {
         cx.log.dropped.push((pc, addr));
         return;
     }
+    let near = w.near >> lane & 1 != 0;
     for d in addr / 4..(addr + n as u64).div_ceil(4) {
+        crate::float::note_store(d, near);
         if t {
             cx.taint.insert(d);
         } else {
@@ -622,7 +630,14 @@ pub fn buffer(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
             continue;
         }
         if typed {
-            let (bits, _) = buffer_format(fmt).ok_or_else(|| un(pc, format!("buffer format {fmt}")))?;
+            // A null descriptor (no records, as a slot the title left empty or an unwritten heap
+            // entry) has no format and every access is out of range: loads give 0, stores do
+            // nothing (the range check below; GUESS for the console).
+            let (bits, _): (&[u32], Numeric) = match buffer_format(fmt) {
+                Some(f) => f,
+                None if records == 0 => (&[], Numeric::Uint),
+                None => return Err(un(pc, format!("buffer format {fmt}"))),
+            };
             let size = u64::from(bits.iter().sum::<u32>() / 8);
             if store {
                 let mut ch = [0u32; 4];
@@ -631,7 +646,7 @@ pub fn buffer(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
                     *slot = if d16 {
                         let x = w.vreg(dreg + c / 2, lane) >> (16 * (c % 2)) & 0xFFFF;
                         // d16: f16 or 16-bit integer channels.
-                        if matches!(buffer_format(fmt).unwrap().1, Numeric::Uint | Numeric::Sint) { x } else { float::f16_to_f32(x).to_bits() }
+                        if matches!(buffer_format(fmt).map(|f| f.1), Some(Numeric::Uint | Numeric::Sint)) { x } else { float::f16_to_f32(x).to_bits() }
                     } else {
                         w.vreg(dreg + c, lane)
                     };

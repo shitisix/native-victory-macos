@@ -143,6 +143,9 @@ pub struct StoreLog {
     pub stores: Vec<Store>,
     /// (pc, address) of loads outside mapped memory: they read zeros.
     pub missed: Vec<(usize, u64)>,
+    /// (pc, address) of loads of four bytes or more that read only the scrub byte 0xab: memory
+    /// the capture never held (the first 64).
+    pub filled: Vec<(usize, u64)>,
     /// (pc, address) of stores outside mapped memory: dropped.
     pub dropped: Vec<(usize, u64)>,
     /// Whether stores are logged (a sweep may only need the final memory).

@@ -68,8 +68,15 @@ pub struct Outcome {
     pub log: StoreLog,
     /// Approximate dwords of memory at the end (address / 4).
     pub taint: HashSet<u64>,
+    /// A read of LDS no instruction had written: the program depends on undefined memory.
+    pub lds_undefined: bool,
     /// Waves run.
     pub waves: u64,
+    /// A compare of an approximate value had its operands within 2 ULP: the console and Metal may
+    /// legitimately decide it differently.
+    pub near_compare: bool,
+    /// Dwords whose last store was by a lane that had a near compare: only these are excused by it.
+    pub near_dw: HashSet<u64>,
     /// Instructions executed.
     pub steps: u64,
 }
@@ -158,6 +165,8 @@ pub fn run(
 ) -> Result<Outcome, Stop> {
     let lanes = if d.program.wave64 { 64 } else { 32 };
     let lds_bytes = d.lds_bytes.unwrap_or((d.rsrc2 >> 15 & 0x1FF) * 512) as usize;
+    crate::float::take_near();
+    crate::float::take_near_dw();
     let mut out = Outcome { log: StoreLog { keep: keep_stores, ..Default::default() }, ..Default::default() };
     let mut rng = Rng(match schedule {
         Schedule::Random(s) => s.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
@@ -171,21 +180,27 @@ pub fn run(
                 out.waves += waves.len() as u64;
                 let mut lds = vec![0u8; lds_bytes];
                 let mut lds_taint = HashSet::new();
+                let mut lds_written = vec![false; lds_bytes];
                 let mut cx = Ctx {
                     program: &d.program,
                     mem: &mut *mem,
                     images: &mut *images,
                     lds: &mut lds,
                     lds_taint: &mut lds_taint,
+                    lds_written: &mut lds_written,
+                    lds_undefined: &mut out.lds_undefined,
                     log: &mut out.log,
                     taint: &mut out.taint,
                     group,
+                    ps: None,
                 };
                 run_group(&mut waves, &mut cx, schedule, limits, &mut rng)?;
                 out.steps += waves.iter().map(|w| w.steps).sum::<u64>();
             }
         }
     }
+    out.near_compare = crate::float::take_near();
+    out.near_dw = crate::float::take_near_dw();
     Ok(out)
 }
 

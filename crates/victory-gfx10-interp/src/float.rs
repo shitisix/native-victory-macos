@@ -26,6 +26,10 @@ impl Mode {
     pub fn round(self) -> u32 {
         self.0 & 0xF
     }
+    /// `FP_ROUND` of f16 and f64 (bits 3:2): 0 nearest even, 1 +inf, 2 -inf, 3 toward zero.
+    pub fn round16_64(self) -> u32 {
+        self.0 >> 2 & 3
+    }
     /// Single-precision denormals kept on input and output.
     pub fn denorm32(self) -> bool {
         self.0 >> 4 & 3 == 3
@@ -243,6 +247,7 @@ pub fn f16_to_f32(h: u32) -> f32 {
 /// A value to f16, to nearest even (or toward zero), denormals made ([SEM] `to_f16`); then
 /// flushed as the mode says. NaN: a quiet NaN of the sign.
 pub fn f64_to_f16_mode(m: Mode, x: f64, toward_zero: bool) -> u32 {
+    let toward_zero = toward_zero || m.round16_64() == 3;
     let b = x.to_bits();
     let sign = (b >> 48) as u32 & 0x8000;
     if x.is_nan() {
@@ -267,7 +272,14 @@ pub fn f64_to_f16_mode(m: Mode, x: f64, toward_zero: bool) -> u32 {
     ftz16(m, sign | bits)
 }
 
+/// A format conversion (typed loads and stores, image data): always to nearest even, whatever
+/// MODE says.
 pub fn f32_to_f16(m: Mode, x: f32) -> u32 {
+    f64_to_f16_mode(Mode(m.0 & !0xC), f64::from(x), false)
+}
+
+/// An ALU result: rounded as MODE's f16 rounding says.
+pub fn f32_to_f16_alu(m: Mode, x: f32) -> u32 {
     f64_to_f16_mode(m, f64::from(x), false)
 }
 
@@ -413,7 +425,7 @@ pub fn turns(m: Mode, x: u32, cosine: bool) -> u32 {
         return 0;
     }
     let a = part * std::f64::consts::TAU;
-    wr(m, (if cosine { a.cos() } else { a.sin() }) as f32)
+    bias32(wr(m, (if cosine { a.cos() } else { a.sin() }) as f32))
 }
 
 /// The transcendental and reciprocal family on f32 ([SEM] `transcendental`): NaN quieted,
@@ -435,7 +447,7 @@ pub fn transcendental32(m: Mode, op: &str, x: u32) -> u32 {
         "exp" => f.exp2(),
         _ => unreachable!("{op}"),
     };
-    wr(m, r as f32)
+    bias32(wr(m, r as f32))
 }
 
 pub fn transcendental16(m: Mode, op: &str, x: u32) -> u32 {
@@ -454,7 +466,7 @@ pub fn transcendental16(m: Mode, op: &str, x: u32) -> u32 {
         "exp" => f.exp2(),
         _ => unreachable!("{op}"),
     };
-    f64_to_f16_mode(m, r, false)
+    bias16(f64_to_f16_mode(m, r, false))
 }
 
 /// The rounding family on f32: NaN passes, denormals flushed first.
@@ -534,4 +546,73 @@ pub fn cube(op: &str, x: f32, y: f32, z: f32) -> f32 {
         }
         _ => unreachable!("{op}"),
     }
+}
+
+thread_local! {
+    static BIAS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static NEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NEAR_DW: std::cell::RefCell<std::collections::HashSet<u64>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+/// Interval mode: shifts every transcendental result (rcp, rsq, sqrt, exp, log, sin, cos) by
+/// `ulps` ULPs, f32 and f16 alike, on this thread (0 = the exact ones rounded). The judge reruns
+/// a program at -2 and +2 to learn how far the consoles and Metals approximate units can move
+/// what is derived from them (`docs/approx-groups.md`).
+pub fn set_bias(ulps: i32) {
+    BIAS.with(|b| b.set(ulps));
+}
+fn shift_key(x: u32, bits: u32, by: i32) -> u32 {
+    let (top, mask) = (1u32 << (bits - 1), (1u32 << (bits - 1)) - 1);
+    let key = if x & top != 0 { top - (x & mask) } else { x | top };
+    let k = i64::from(key) + i64::from(by);
+    let k = k.clamp(0, (i64::from(top) << 1) - 1) as u32;
+    if k >= top { k & mask } else { top | (top - k) }
+}
+/// A finite non-zero result moved by the bias; zeros, infinities and NaNs stay.
+fn bias32(r: u32) -> u32 {
+    let by = BIAS.with(|b| b.get());
+    if by == 0 || r & 0x7FFF_FFFF == 0 || r & 0x7F80_0000 == 0x7F80_0000 {
+        return r;
+    }
+    shift_key(r, 32, by)
+}
+fn bias16(r: u32) -> u32 {
+    let by = BIAS.with(|b| b.get());
+    if by == 0 || r & 0x7FFF == 0 || r & 0x7C00 == 0x7C00 {
+        return r;
+    }
+    shift_key(r & 0xFFFF, 16, by)
+}
+/// Notes a float compare of a value derived from an approximate operation: when the two
+/// operands are within 2 ULP (f16: 2 half ULPs), the consoles and Metals different errors may
+/// decide it differently, so the branch it feeds may flip legitimately.
+pub fn note_compare(bits: u32, a: u32, b: u32) -> bool {
+    let near = if bits == 16 {
+        let key = |x: u32| if x >> 15 & 1 != 0 { 0x8000 - (x & 0x7FFF) } else { x | 0x8000 };
+        key(a & 0xFFFF).abs_diff(key(b & 0xFFFF)) <= 2
+    } else {
+        crate::compare::ulps(a, b) <= crate::compare::ULPS
+    };
+    if near {
+        NEAR.with(|n| n.set(true));
+    }
+    near
+}
+/// A store of dword `dw` by a lane that had a near compare (`Wave::near`) is excused in interval
+/// mode; any later store of it by another lane is not.
+pub fn note_store(dw: u64, near: bool) {
+    NEAR_DW.with(|s| {
+        if near {
+            s.borrow_mut().insert(dw);
+        } else {
+            s.borrow_mut().remove(&dw);
+        }
+    });
+}
+/// The dwords last stored by a lane with a near compare since the last call; clears them.
+pub fn take_near_dw() -> std::collections::HashSet<u64> {
+    NEAR_DW.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+/// Whether a tainted float compare was near-equal since the last call; clears it.
+pub fn take_near() -> bool {
+    NEAR.with(|n| n.replace(false))
 }

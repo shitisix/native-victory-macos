@@ -122,6 +122,13 @@ fn perm(s0: u32, s1: u32, sel: u32) -> u32 {
 /// The value of one lane: `s` are the sources after selection and modifiers, as the source
 /// types say (f16 and 16-bit integers in the low 16 bits).
 fn lane_op(name: &str, m: Mode, s: [u64; 3], lane: usize, carry_in: bool, clamp: bool) -> Result<R, String> {
+    // f64 arithmetic is computed to nearest even only.
+    if m.round16_64() != 0
+        && name.ends_with("f64")
+        && ["add", "mul", "fma", "ldexp", "rcp", "rsq", "sqrt", "div"].iter().any(|op| name.starts_with(&format!("v_{op}")))
+    {
+        return Err(format!("{name} under a non-default f64 rounding mode"));
+    }
     let a = s[0] as u32;
     let b = s[1] as u32;
     let c = s[2] as u32;
@@ -732,6 +739,9 @@ pub fn valu(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
     if d.inst.encoding == victory_shader::gfx10::Encoding::Vop3p {
         return packed(w, d, v, cx);
     }
+    if name.starts_with("v_interp_") && d.inst.encoding == victory_shader::gfx10::Encoding::Vop3 {
+        return crate::pixel::vintrp16(w, d, v, cx);
+    }
     if name.starts_with("v_div_") || name.starts_with("v_interp") || name.starts_with("v_dot") {
         return Err(un(name.into()));
     }
@@ -798,6 +808,16 @@ pub fn valu(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
         }
         let ci = carry_in_mask.is_some_and(|mk| mk >> lane & 1 != 0);
         if compare_op {
+            if t && !name.contains("class") {
+                let near = match &name[name.len() - 3..] {
+                    "f32" => float::note_compare(32, s[0] as u32, s[1] as u32),
+                    "f16" => float::note_compare(16, s[0] as u32, s[1] as u32),
+                    _ => false,
+                };
+                if near {
+                    w.near |= 1 << lane;
+                }
+            }
             if compare(name, m, s).map_err(un)? {
                 mask_out |= 1 << lane;
             }

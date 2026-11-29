@@ -84,10 +84,16 @@ pub struct Ctx<'a> {
     pub lds: &'a mut Vec<u8>,
     /// Approximate dwords of LDS (byte address / 4).
     pub lds_taint: &'a mut HashSet<u32>,
+    /// Which LDS bytes the program has written, and whether it read one it had not (undefined
+    /// on the console; the interpreter's zero is only a choice).
+    pub lds_written: &'a mut Vec<bool>,
+    pub lds_undefined: &'a mut bool,
     pub log: &'a mut StoreLog,
     /// Approximate dwords of memory (address / 4).
     pub taint: &'a mut HashSet<u64>,
     pub group: [u32; 3],
+    /// What a pixel shader launch holds ([`crate::pixel`]); none for compute.
+    pub ps: Option<&'a mut crate::pixel::PsCtx>,
 }
 
 /// The GPU address of the program's code (what `s_getpc_b64` gives at offset 0): code is
@@ -146,7 +152,8 @@ fn step_inner(w: &mut Wave, cx: &mut Ctx) -> Result<Event, Stop> {
         Encoding::Mubuf | Encoding::Mtbuf => crate::mem::buffer(w, &d, cx),
         Encoding::Flat | Encoding::Global | Encoding::Scratch => crate::mem::flat(w, &d, cx),
         Encoding::Mimg => crate::image::mimg(w, &d, cx),
-        Encoding::Exp | Encoding::Vintrp => Err(Stop::Unsupported { pc, what: format!("{} (a graphics stage)", d.name) }),
+        Encoding::Vintrp => crate::pixel::vintrp(w, &d, cx),
+        Encoding::Exp => crate::pixel::export(w, &d, cx),
     }
 }
 
@@ -223,6 +230,7 @@ fn sop(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
     // EXEC-modifying forms ([ISA] S_AND_SAVEEXEC_B64 etc.): `sdst` gets the old EXEC (the new
     // one for `*_wrexec`), EXEC the result, SCC whether it is not zero.
     if let Some(op) = name.strip_prefix("s_").and_then(|n| n.strip_suffix(if lanes64 { "_b64" } else { "_b32" })) {
+        let wrexec = op.ends_with("_wrexec");
         if let Some(op) = op.strip_suffix("_saveexec").or(op.strip_suffix("_wrexec")) {
             let s0 = get(0)? & w.lane_mask();
             let e = exec;
@@ -239,7 +247,7 @@ fn sop(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
                 "orn1" => !s0 | e,
                 _ => return Err(un(pc, name)),
             } & w.lane_mask();
-            let saved = if name.ends_with("_wrexec") { r } else { e };
+            let saved = if wrexec { r } else { e };
             if let Some((code, dwords)) = dst {
                 write_s(w, code, dwords, saved, false);
             }
@@ -626,9 +634,7 @@ fn sop(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
             }
             let fm = (((1u64 << size) - 1) as u32) << off;
             w.mode = Mode(w.mode.0 & !fm | (x << off) & fm);
-            if w.mode.round() != 0 {
-                return Err(un(pc, format!("float round mode {:#x}", w.mode.round())));
-            }
+            round_modelled(w.mode.round()).map_err(|what| un(pc, what))?;
             return Ok(Event::Next);
         }
         "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {
@@ -636,6 +642,15 @@ fn sop(w: &mut Wave, d: &Decoded, cx: &mut Ctx) -> Result<Event, Stop> {
         }
         _ => Err(un(pc, name)),
     }
+}
+
+/// MODE FP_ROUND (bits 3:0) the interpreter models: f32 to nearest even; f16 and f64 to nearest
+/// even or toward zero (+inf and -inf are not modelled).
+fn round_modelled(round: u32) -> Result<(), String> {
+    if round & 3 != 0 || matches!(round >> 2 & 3, 1 | 2) {
+        return Err(format!("float round mode {round:#x}"));
+    }
+    Ok(())
 }
 
 fn cmp_by(op: &str, ord: std::cmp::Ordering) -> bool {
@@ -679,10 +694,10 @@ fn sopp(w: &mut Wave, d: &Decoded) -> Result<Event, Stop> {
         "s_barrier" => Ok(Event::Barrier),
         // GFX10 `s_round_mode` and `s_denorm_mode` set MODE[3:0] and MODE[7:4] ([ISA] SOPP).
         "s_round_mode" => {
-            if imm & 0xF != 0 {
-                return Err(un(pc, format!("float round mode {:#x}", imm & 0xF)));
-            }
-            w.mode = Mode(w.mode.0 & !0xF);
+            // f32 to nearest even; f16/f64 to nearest even or toward zero (the +inf and -inf
+            // modes are not modelled).
+            round_modelled(u32::from(imm & 0xF)).map_err(|what| un(pc, what))?;
+            w.mode = Mode(w.mode.0 & !0xF | u32::from(imm & 0xF));
             Ok(Event::Next)
         }
         "s_denorm_mode" => {
@@ -776,5 +791,7 @@ pub fn read_bytes(cx: &mut Ctx, pc: usize, addr: u64, out: &mut [u8]) {
     if cx.mem.read(addr, out).is_err() {
         out.fill(0);
         cx.log.missed.push((pc, addr));
+    } else if out.len() >= 4 && out.iter().all(|&b| b == 0xAB) && cx.log.filled.len() < 64 {
+        cx.log.filled.push((pc, addr));
     }
 }
