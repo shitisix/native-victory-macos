@@ -178,8 +178,10 @@ pub fn counts() -> (u64, u64) {
 /// What a translation depends on besides its container: the translator
 /// (`victory_shader::SOURCE_HASH`: its sources, manifest, the lock file and
 /// the compiler), the entry's encoding (this file's text) and the
-/// translation settings (the loop limit, which a diagnostics build can
-/// change at run time).
+/// translation settings: the loop limit, which a diagnostics build can
+/// change at run time, and the translator's environment switches
+/// (`victory_shader::emit::TRANSLATION_SWITCHES`: `VICTORY_DEBUG_*`,
+/// `VICTORY_NO_LOCKSTEP`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -190,18 +192,26 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit)
+        let switches = victory_shader::emit::translation_switches();
+        if !switches.is_empty() {
+            tracing::warn!(
+                switches = switches.trim_end().replace('\n', " "),
+                "translation switches set: translations are cached apart from those made without them"
+            );
+        }
+        key(victory_shader::SOURCE_HASH, ENCODING, limit, switches)
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
-fn key(translator: &str, encoding: &[u8], limit: u32) -> [u8; 32] {
+fn key(translator: &str, encoding: &[u8], limit: u32, switches: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator.as_bytes());
     h.update(blake3::hash(encoding).as_bytes());
     h.update(&limit.to_le_bytes());
+    h.update(switches.as_bytes());
     *h.finalize().as_bytes()
 }
 
@@ -296,6 +306,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         narrow_waves: narrow_waves(),
         // The host's waves are the console's size.
         wave32_host: false,
+        // `WaveSize(64)` is what D3DMetal is given.
+        wave64_as_wave32: false,
+        wave_slot_merges: &[],
         // The D3D12 host copies title memory: it needs the pages marked.
         zero_copy_memory: false,
         rect_list: false,
@@ -303,6 +316,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         extra_params: 0,
         // `DispatchX` runs thread counts as group counts here (`list::dispatch_x`).
         thread_counts: false,
+        // Metal's vertex layout rule; the D3D12 host has no such limit.
+        mesh_repack: false,
+        mesh_fit: false,
     };
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
@@ -708,21 +724,30 @@ mod tests {
     }
 
     /// The key's parts: a change to any of them (the translator's sources,
-    /// this file's encoding, the loop limit) makes another key, so no entry
-    /// written before it is read.
+    /// this file's encoding, the loop limit, the translation switches) makes
+    /// another key, so no entry written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
-        let k = key("0123456789abcdef", b"encoding", 1 << 20);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20));
-        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20));
-        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20));
-        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19));
+        let k = key("0123456789abcdef", b"encoding", 1 << 20, "");
+        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, ""));
+        assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, ""));
+        // A debug switch's translations are not those of a run without it.
+        let with = |switches| key("0123456789abcdef", b"encoding", 1 << 20, switches);
+        assert_eq!(k, with(""));
+        assert_ne!(k, with("VICTORY_DEBUG_PS_RED=1\n"));
+        assert_ne!(
+            with("VICTORY_DEBUG_PS_RED=1\n"),
+            with("VICTORY_DEBUG_VS_TRI=1\n")
+        );
         assert_eq!(
             *build(),
             key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
-                victory_shader::emit::loop_limit()
+                victory_shader::emit::loop_limit(),
+                victory_shader::emit::translation_switches()
             )
         );
         // The encoding part is this file as built.

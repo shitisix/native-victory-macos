@@ -4,14 +4,17 @@
 //! types.
 //!
 //! Host pipelines are made on a pipeline's first draw, not at creation:
-//! Grand Theft Auto VI creates some 60,000 pipelines in its first 20
+//! the game creates some 60,000 pipelines in its first 20
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
 //!
 //! shortcut: only vertex plus pixel pipelines from streams and compute
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only. The 32-byte
+//! and the plain graphics description, keep their containers only. On the
+//! native host with `VICTORY_STREAM_PIPELINES=1` (see [`stream_pipelines`]),
+//! mesh plus pixel pipelines from streams get one too; amplification,
+//! tessellation and geometry stages are refused (`native::paths::plan`). The 32-byte
 //! packet after the header stays zero: titles only copy it inline, which
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -23,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
-const PIPELINE_IIDS: [Iid; 4] = [
+pub(crate) const PIPELINE_IIDS: [Iid; 4] = [
     guid(
         0x765a30f3,
         0xf624,
@@ -83,6 +86,9 @@ pub(crate) struct Shader {
     /// host put it together), to read it again for [`native_threads`].
     #[cfg(target_os = "macos")]
     at: std::sync::atomic::AtomicUsize,
+    /// Its part in the indirect light's estimate, by its name (`native::ambient`).
+    #[cfg(target_os = "macos")]
+    pub(crate) ambient: Option<victory_backend::resources::AmbientRole>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -94,6 +100,17 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
+/// The containers the title registered, by their short hash ([`Shader::hash`]): what the pipeline
+/// list (`native::pipeline_list`) names them by.
+#[cfg(target_os = "macos")]
+static BY_HASH: Mutex<Option<HashMap<String, Arc<Shader>>>> = Mutex::new(None);
+
+/// The container the title registered with short hash `hash`, if it did.
+#[cfg(target_os = "macos")]
+pub(crate) fn registered(hash: &str) -> Option<Arc<Shader>> {
+    BY_HASH.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(hash).cloned()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -103,6 +120,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .entry(*full.as_bytes())
         .or_insert_with(|| {
             let s = Arc::new(Shader::new(stage, bytes));
+            #[cfg(target_os = "macos")]
+            BY_HASH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(s.hash.clone(), s.clone());
             // Tests that read containers back would race the translation, which lets them go.
             #[cfg(target_os = "macos")]
             if !cfg!(test) || stage == "prewarm-test" {
@@ -132,14 +151,13 @@ pub(crate) fn prewarm_next(shader: &Arc<Shader>) {
 fn prewarm(shader: &Arc<Shader>) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static POOL: OnceLock<bool> = OnceLock::new();
-    static QUEUED: AtomicUsize = AtomicUsize::new(0);
-    static DONE: AtomicUsize = AtomicUsize::new(0);
+    // Counted in `crate::loading`, whose indicator shows them.
     static DXIL: AtomicUsize = AtomicUsize::new(0);
     let on = *POOL.get_or_init(|| {
         if std::env::var_os("VICTORY_NO_SHADER_PREWARM").is_some_and(|v| !v.is_empty() && v != "0") {
             return false;
         }
-        let cores = std::thread::available_parallelism().map_or(8, usize::from);
+        let cores = victory_platform::cpu::parallelism().unwrap_or(8);
         let n = crate::prewarm::pool_size(cores);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("shader-prewarm-{i}")).spawn(|| {
@@ -147,10 +165,13 @@ fn prewarm(shader: &Arc<Shader>) {
                 loop {
                     let s = QUEUE.pop();
                     let held = s.native().map_or(0, |h| h.dxil.len());
+                    if let (Ok(h), Some(l)) = (s.native(), prewarm_libraries()) {
+                        let _ = l.warm(h);
+                    }
                     let dxil_mb = (DXIL.fetch_add(held, Relaxed) + held) >> 20;
-                    let n = DONE.fetch_add(1, Relaxed) + 1;
+                    let n = crate::loading::shader_prewarmed();
                     if n.is_power_of_two() {
-                        tracing::info!("shaders prewarmed n={n} pending={} dxil_mb={dxil_mb}", QUEUED.load(Relaxed).saturating_sub(n));
+                        tracing::info!("shaders prewarmed n={n} pending={} dxil_mb={dxil_mb}", crate::loading::shaders_queued().saturating_sub(n));
                     }
                 }
             });
@@ -160,9 +181,26 @@ fn prewarm(shader: &Arc<Shader>) {
         true
     });
     if on {
-        QUEUED.fetch_add(1, Relaxed);
+        crate::loading::shader_queued();
         QUEUE.push(shader.clone(), with_first_binds(|l| l.contains(&shader.hash)));
     }
+}
+
+/// `VICTORY_PREWARM_LIBRARIES=0` turns it off: the prewarm pool converts each shader it translates
+/// to its Metal library too (`native::shaders::LibraryWarmup`, through the library cache), so a
+/// run with an empty cache does not convert some 2,000 libraries while its first world frame
+/// binds their pipelines; a run whose cache holds them finds each in a few milliseconds.
+#[cfg(target_os = "macos")]
+fn prewarm_libraries() -> Option<&'static crate::native::shaders::LibraryWarmup> {
+    static L: OnceLock<Option<crate::native::shaders::LibraryWarmup>> = OnceLock::new();
+    L.get_or_init(|| {
+        if std::env::var_os("VICTORY_PREWARM_LIBRARIES").is_some_and(|v| v == "0") {
+            return None;
+        }
+        victory_metal::disk::dir()?;
+        crate::native::shaders::LibraryWarmup::open().ok()
+    })
+    .as_ref()
 }
 
 /// The list of first binds ([`crate::prewarm::FirstBinds`]), read from the cache folder on first use.
@@ -194,6 +232,8 @@ impl Shader {
             threads: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             at: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            ambient: (stage == "compute").then(|| crate::native::ambient::role(bytes)).flatten(),
         }
     }
 
@@ -210,7 +250,8 @@ impl Shader {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}_{}.bin", self.stage, self.hash)), &*container);
                 }
                 // A vertex shader keeps its container: a rectangle-list draw translates it again.
-                if self.stage != "vertex" {
+                // So does every shader while a frame capture is asked for, which holds them.
+                if self.stage != "vertex" && !crate::native::capture::armed() {
                     *container = Vec::new();
                 }
                 made
@@ -222,6 +263,12 @@ impl Shader {
 
 #[cfg(target_os = "macos")]
 impl Shader {
+    /// The container's bytes, if it still holds them (all of them while a frame capture is asked
+    /// for, `native::capture::armed`).
+    pub(crate) fn container_bytes(&self) -> Vec<u8> {
+        self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Whether the translation for the native host is made (or refused) already.
     pub(crate) fn native_ready(&self) -> bool {
         self.native.get().is_some()
@@ -401,6 +448,26 @@ struct Pipeline {
     /// Its graphics state, for the native host (streams only).
     #[cfg(target_os = "macos")]
     graphics: Option<Box<crate::native::state::Graphics>>,
+    /// The device method that made it (counted by `native::paths`).
+    #[cfg(target_os = "macos")]
+    origin: Origin,
+}
+
+pub(crate) use crate::native::paths::Origin;
+
+/// `VICTORY_STREAM_PIPELINES=1`: device methods 0x1b8, 0x1c8 and 0x218 (the console's pipeline
+/// pieces) answer `E_NOTIMPL`, as on the Wine route, so the title makes its pipelines as on PC,
+/// through streams (0x2b0) and compute descriptions (0x58, 0x1f0) of its own shader containers.
+/// Read once.
+pub(crate) fn stream_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STREAM_PIPELINES").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The device method title pipeline `this` came from.
+#[cfg(target_os = "macos")]
+pub(crate) fn origin(this: This) -> Option<Origin> {
+    (!this.is_null()).then(|| pipeline(this).origin)
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -415,6 +482,29 @@ pub(crate) fn native_stages(
     let p = pipeline(this);
     let stages = p.shaders.iter().map(|s| (s.stage, s.clone())).collect();
     Some((stages, p.graphics.as_deref().cloned()))
+}
+
+/// A title pipeline object made again from a frame capture's record of one (`victory replay`):
+/// the device method's name as the capture writes it, the stages' names and containers, and
+/// its graphics state.
+#[cfg(target_os = "macos")]
+pub(crate) fn rebuild(origin: &str, stages: &[(&str, Vec<u8>)], graphics: Option<crate::native::state::Graphics>) -> Option<This> {
+    let origin = match origin {
+        "compute" => Origin::Compute,
+        "described" => Origin::Described,
+        "console" => Origin::Console,
+        _ => Origin::Stream,
+    };
+    const NAMES: [&str; 9] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "mesh", "amplification", "prewarm-test"];
+    let shaders = stages
+        .iter()
+        .map(|(stage, bytes)| {
+            let name: &'static str = NAMES.iter().find(|n| **n == *stage).copied().unwrap_or_else(|| Box::leak(stage.to_string().into_boxed_str()));
+            shader(name, bytes)
+        })
+        .collect();
+    let mut out = std::ptr::null();
+    (hand_out(origin, shaders, graphics.map(Box::new), &PIPELINE_IIDS[0], &mut out) == crate::object::S_OK).then_some(out)
 }
 
 /// Stage names, in description order.
@@ -624,13 +714,15 @@ fn code_of(code: &Bytecode) -> Option<*const [u8]> {
 }
 
 fn hand_out(
+    origin: Origin,
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
     #[cfg(target_os = "macos")] graphics: Option<Box<crate::native::state::Graphics>>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?shaders, "pipeline state");
+    tracing::trace!(?shaders, ?origin, "pipeline state");
+    crate::native::paths::created(origin, crate::native::paths::Kind::of(shaders.iter().map(|s| s.stage)));
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -642,6 +734,8 @@ fn hand_out(
         host,
         #[cfg(target_os = "macos")]
         graphics,
+        #[cfg(target_os = "macos")]
+        origin,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -663,7 +757,7 @@ pub(crate) fn derive(
     let from = pipeline(base);
     let shaders = from.shaders.clone();
     let graphics = graphics(from.graphics.as_deref());
-    hand_out(shaders, Some(Box::new(graphics)), iid, out)
+    hand_out(from.origin, shaders, Some(Box::new(graphics)), iid, out)
 }
 
 /// Device method.
@@ -680,6 +774,7 @@ pub(crate) extern "system" fn create_graphics(
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
+        Origin::Described,
         shaders,
         #[cfg(windows)]
         None,
@@ -702,6 +797,7 @@ pub(crate) extern "system" fn create_compute(
         return E_INVALIDARG;
     };
     hand_out(
+        Origin::Compute,
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
@@ -745,6 +841,7 @@ pub(crate) extern "system" fn create_unread_1c8(
                     }
                 };
                 return hand_out(
+                    Origin::Console,
                     stages,
                     Some(Box::new(crate::native::state::Graphics::guess_from(&image))),
                     iid,
@@ -839,6 +936,7 @@ pub(crate) extern "system" fn create_compute_pieces(
         // SAFETY: as above.
         if let Some(container) = unsafe { compute_container(root.as_deref(), desc.add(8)) } {
             return hand_out(
+                Origin::Console,
                 vec![shader("compute", &container)],
                 #[cfg(windows)]
                 None,
@@ -961,6 +1059,7 @@ fn create_unread_at(
         dump_description(slot, _desc);
     }
     hand_out(
+        Origin::Console,
         Vec::new(),
         #[cfg(windows)]
         None,
@@ -1045,6 +1144,7 @@ pub(crate) extern "system" fn create_stream(
     #[allow(unused_variables)]
     let (shaders, graphics) = read_stream(stream, copy);
     hand_out(
+        Origin::Stream,
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
@@ -1138,6 +1238,15 @@ pub(crate) fn test_compute(code: &[u8]) -> This {
         create_compute(std::ptr::null(), &head, &PIPELINE_IIDS[0], &mut out),
         crate::object::S_OK
     );
+    out
+}
+
+/// A pipeline of the stream `stream` (whose pointers are live), as device method 0x2b0 makes it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_stream(stream: &[u8]) -> This {
+    let desc = StreamDesc { size: stream.len(), stream: stream.as_ptr() };
+    let mut out = std::ptr::null();
+    assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), crate::object::S_OK);
     out
 }
 
@@ -1470,7 +1579,7 @@ mod tests {
         assert_eq!(s.size, 3);
     }
 
-    /// The stream layout Grand Theft Auto VI builds (title+0x86f090): root
+    /// The stream layout the game builds (title+0x86f090): root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.

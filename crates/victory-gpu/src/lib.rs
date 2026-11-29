@@ -44,6 +44,7 @@ mod host;
 #[cfg(windows)]
 mod indirect;
 pub mod list;
+pub mod loading;
 #[cfg(windows)]
 mod memory;
 pub mod object;
@@ -68,6 +69,7 @@ mod prewarm;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+pub mod stats;
 mod switch;
 #[cfg(target_os = "macos")]
 mod variant;

@@ -103,7 +103,7 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
     }
     let hr = match found {
         Some(object) => {
-            expose(object);
+            expose(object, kind);
             add_ref(object);
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(object) };
@@ -146,6 +146,13 @@ pub fn set_bridge(bridge: Bridge) {
     }
 }
 
+/// Signatures (in `victory-rt`'s notation: `i` integer, `d` double, `f` float, `>`, result) of the methods
+/// that take a float by value, for hosts that cannot read them from where the Windows ABI puts them
+/// (the arm64 host); every other method is called with its integer arguments.
+pub fn method_sigs() -> Vec<(usize, &'static str)> {
+    crate::list::method_sigs()
+}
+
 /// Whether `word`, the first word of something in title memory, is `table` or its bridged copy:
 /// the test for "one of our objects".
 pub(crate) fn is_table(word: usize, table: *const *const ()) -> bool {
@@ -156,8 +163,28 @@ pub(crate) fn is_table(word: usize, table: *const *const ()) -> bool {
             .is_some_and(|copy| word == copy as usize)
 }
 
+/// The area a bridged table of each kind is named by in traces and the host-call profiler.
+const AREAS: [&str; 16] = [
+    "d3d12 device",
+    "d3d12 DXGI device",
+    "d3d12 adapter",
+    "d3d12 factory",
+    "d3d12 output",
+    "d3d12 heap",
+    "d3d12 resource",
+    "d3d12 fence",
+    "d3d12 command queue",
+    "d3d12 command allocator",
+    "d3d12 command list",
+    "d3d12 descriptor heap",
+    "d3d12 root signature",
+    "d3d12 query heap",
+    "d3d12 command signature",
+    "d3d12 pipeline state",
+];
+
 /// An object leaves for the title: its table becomes one the title can call. Idempotent.
-fn expose(object: This) {
+fn expose(object: This, kind: usize) {
     let Some(bridge) = BRIDGE.get() else { return };
     // SAFETY: `object` is one of ours; its first word points at a `Table` (length just before)
     // unless it was bridged already.
@@ -167,7 +194,7 @@ fn expose(object: This) {
             return;
         }
         let len = *functions.cast::<usize>().sub(1);
-        (bridge.expose)(object.cast(), len, "d3d12");
+        (bridge.expose)(object.cast(), len, AREAS.get(kind).copied().unwrap_or("d3d12"));
     }
 }
 
@@ -202,6 +229,13 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_before::<T>(this, |_| {})
+}
+
+/// [`release_boxed`], running `last` on the object just before it is freed. Only the release
+/// whose atomic decrement reaches 0 runs it: a check of [`refs`] before releasing can see 2 in
+/// two threads releasing at once, and then neither would.
+pub(crate) fn release_boxed_before<T>(this: This, last: impl FnOnce(&mut T)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -217,7 +251,9 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                 }
             }
             // SAFETY: that was the last reference to a `Box<T>`.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            let mut object = unsafe { Box::from_raw(this.cast_mut().cast::<T>()) };
+            last(&mut object);
+            drop(object);
             0
         }
         Ok(n) => n - 1,

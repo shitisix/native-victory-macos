@@ -178,8 +178,7 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
         && let Some(t) = texture_layout(desc)
     {
         // As the console: the layout's own alignment unless more is asked
-        // (4 KiB for 4 KiB modes, where PC says 64 KiB). Grand Theft Auto
-        // VI keeps these sizes in its texture tables, and its streaming
+        // (4 KiB for 4 KiB modes, where PC says 64 KiB). the game keeps these sizes in its texture tables, and its streaming
         // asserts when they disagree with the streamed layout.
         let alignment = desc.alignment.max(t.alignment);
         if !alignment.is_power_of_two() {
@@ -637,7 +636,7 @@ static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::
 
 /// Committed resources get their memory from the title's general
 /// allocator, as on the console, where titles hook it to place graphics
-/// memory themselves (Grand Theft Auto VI places its back buffers in a
+/// memory themselves (the game places its back buffers in a
 /// block of its own and checks they fill it). The runtime names it before
 /// the device exists.
 pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
@@ -1149,7 +1148,7 @@ fn host_desc(desc: &ResourceDesc) -> Option<ResourceDesc> {
     d.alignment = 0;
     d.flags &= PC_FLAGS;
     // PC refuses depth targets that are also unordered-access (the console
-    // allows both; Grand Theft Auto VI's shadow maps and material depth ask
+    // allows both; the game's shadow maps and material depth ask
     // for it): unordered views of such a texture write its twin
     // (`crate::twin`).
     if d.flags & DEPTH != 0 {
@@ -1490,6 +1489,12 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 /// A texture's description as words (the layout of placed views'
 /// resource descriptions); `None` for buffers.
 pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
+    // `victory replay`: there are no resource objects, only the captured descriptions.
+    #[cfg(target_os = "macos")]
+    // (Never an object: one the capture did not describe has nothing to read.)
+    if let Some(described) = crate::native::capture::replayed_descs() {
+        return described.get(&(this as usize)).map(|d| d.0);
+    }
     let (_, desc) = texture_memory(this)?;
     let mut words = [0u32; 14];
     // SAFETY: 56 bytes in the description's layout.
@@ -1860,6 +1865,7 @@ fn native_info(desc: &ResourceDesc, memory: *const u8) -> Option<crate::native::
         layout: layout.planes.first()?.layout.clone(),
         memory,
         size: usize::try_from(layout.size).ok()?,
+        default_layout: desc.layout == 0 && dimension != Dimension::Tex1d,
     })
 }
 
@@ -1880,8 +1886,42 @@ pub(crate) fn texture_info(this: This) -> Option<crate::native::textures::Textur
     if this.is_null() {
         return None;
     }
+    // `victory replay`: no objects, the captured descriptions.
+    if let Some(described) = crate::native::capture::replayed_descs() {
+        let (desc, memory) = *described.get(&(this as usize))?;
+        drop(described);
+        return placed_info(memory, &desc);
+    }
     let r = resource(this);
     native_info(&r.desc, r.data())
+}
+
+/// A resource object's description as words, padding zeroed (for a capture: a replay makes its
+/// [`texture_info`] again from them and its memory's address).
+#[cfg(target_os = "macos")]
+pub(crate) fn desc_words(this: This) -> Option<[u32; 14]> {
+    const _: () = assert!(size_of::<ResourceDesc>() == 56);
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    // The `repr(C)` layout [`placed_info`] reads back: words 1 and 13 are padding.
+    Some([
+        d.dimension,
+        0,
+        d.alignment as u32,
+        (d.alignment >> 32) as u32,
+        d.width as u32,
+        (d.width >> 32) as u32,
+        d.height,
+        u32::from(d.depth_or_array_size) | u32::from(d.mip_levels) << 16,
+        d.format,
+        d.sample_count,
+        d.sample_quality,
+        d.layout,
+        d.flags,
+        0,
+    ])
 }
 
 /// The texture of resource description `words` placed at `address` (a view of memory the title
@@ -2021,7 +2061,7 @@ pub(crate) extern "system" fn create_committed(
     )
 }
 
-/// Device method 0x3f8, inferred from Grand Theft Auto VI's calls
+/// Device method 0x3f8, inferred from the game's calls
 /// (title+0x193e1b4: its back buffers, heap flag "allow display"): the
 /// committed resource creation of the enhanced-barrier interfaces,
 /// `(heap, heap flags, desc1, initial layout, clear value, protected
@@ -2084,7 +2124,7 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
-/// additions. From Grand Theft Auto VI's call: a resource at a virtual
+/// additions. From the game's call: a resource at a virtual
 /// address the title mapped itself, `(address, desc1, initial barrier
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
@@ -2134,7 +2174,7 @@ pub(crate) extern "system" fn create_at_address(
 }
 
 /// Textures the title placed in its own memory and views without a
-/// resource object (device 0x230, Grand Theft Auto VI's streamed and
+/// resource object (device 0x230, the game's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
 /// shortcut: never released (one host texture per distinct address and
@@ -2812,7 +2852,7 @@ mod tests {
         slot::<Custom>(device, 0xd0)(&mut p, device, 1, 1);
         assert_eq!(p.cpu_pages, 1, "default: not CPU-visible");
 
-        // 0x428: a buffer over memory the title owns, as GTA VI asks.
+        // 0x428: a buffer over memory the title owns, as the game asks.
         type At = extern "system" fn(
             This,
             u64,
@@ -3256,7 +3296,7 @@ mod tests {
         assert!(read == want.as_slice(), "the region's rows, and nothing else");
     }
 
-    /// Two queues, as Grand Theft Auto VI's: a compute list copies a buffer,
+    /// Two queues, as the game's: a compute list copies a buffer,
     /// then waits for a value a graphics list writes at its end, then reads
     /// back the texture that graphics list fills. Submitted first, its first
     /// part runs at once and the rest waits for the graphics list, then

@@ -103,10 +103,13 @@ pub(crate) fn initial(this: This) -> u64 {
 
 /// Raises the value to what the GPU has reached (never lowers it) and wakes the events waiting.
 #[cfg(target_os = "macos")]
-pub(crate) fn raise(this: This, value: u64) {
+/// Whether the value rose (as far as a racing raiser lets one tell).
+pub(crate) fn raise(this: This, value: u64) -> bool {
+    let before = fence(this).value.load(Ordering::Acquire);
     // The test and the store are one step under the waiters' lock: two raisers (the host's timer
     // and a title thread) must not store out of order, which would lower the value.
     set_if(this, |now| now < value, value);
+    before < value
 }
 
 extern "system" fn completed(this: This) -> u64 {
@@ -259,7 +262,7 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
-        // Grand Theft Auto VI reads the value at the fence's address.
+        // the game reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);

@@ -163,7 +163,7 @@ type Deserialize =
 /// host's serialization, so the host's deserializer reads them, and its
 /// object (IUnknown, then the description getter) is laid out as the
 /// console's; without a host `d3d12.dll` (macOS) `rootser` reads them.
-/// Grand Theft Auto VI's upscaler asks with the PC interface id.
+/// the game's upscaler asks with the PC interface id.
 pub extern "system" fn create_deserializer(
     blob: *const u8,
     size: usize,

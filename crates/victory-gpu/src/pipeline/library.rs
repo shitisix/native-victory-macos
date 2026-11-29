@@ -88,6 +88,8 @@ impl Names {
 
     /// Holds `name`, once no other thread does.
     fn hold<'a>(&'a self, name: &'a str) -> Held<'a> {
+        static WAIT: victory_platform::profile::Site = victory_platform::profile::Site::new("pipeline library name wait", victory_platform::profile::Kind::Wait);
+        let _waiting = victory_platform::profile::Scope::new(&WAIT);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         while held.as_ref().is_some_and(|h| h.contains(name)) {
             held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());

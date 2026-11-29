@@ -1,6 +1,6 @@
 //! Draws a presented overlay plane over the picture plane (#15).
 //!
-//! On Series S Grand Theft Auto VI presents two planes: a 1920x1080
+//! On Series S the game presents two planes: a 1920x1080
 //! overlay and the 3840x2160 picture. The console's display hardware blends
 //! the overlay over the picture. Here a compute pass does it into a texture
 //! of the picture's size, which is then copied to the swap chain:

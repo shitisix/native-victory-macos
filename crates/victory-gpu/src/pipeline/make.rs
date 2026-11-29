@@ -1,8 +1,7 @@
 //! Host pipelines are made by workers, not by the title thread that first
 //! records a draw with them. Translating a shader and the host driver's
 //! compile take from milliseconds to seconds each (structurisation of the
-//! biggest compute programs ~0.4 s, some driver compiles 3.4 s), and Grand
-//! Theft Auto VI's first world frame wants over 1,200 new pipelines: made
+//! biggest compute programs ~0.4 s, some driver compiles 3.4 s), and the game's first world frame wants over 1,200 new pipelines: made
 //! on its recording threads, that frame took more than 30 s and the
 //! title's GPU watchdog ended the run (decision 0007, "Pipelines made off
 //! the title's threads").
@@ -226,6 +225,8 @@ fn wait(p: &Pending, frame: u64) {
     }
     let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     let started = Instant::now();
+    static WAIT: victory_platform::profile::Site = victory_platform::profile::Site::new("pipeline wait (draw budget)", victory_platform::profile::Kind::Wait);
+    let _waiting = victory_platform::profile::Scope::new(&WAIT);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -251,7 +252,7 @@ static QUEUES: (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar) =
 fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     let workers = *WORKERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let n = victory_platform::cpu::parallelism().map_or(2, |n| (n / 2).clamp(2, 8));
         (0..n)
             .filter(|i| {
                 let spawned = std::thread::Builder::new()

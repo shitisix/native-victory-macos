@@ -29,7 +29,7 @@ pub static IID: Iid = guid(
 );
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
-/// `ID3D12Device8`, and `ID3D12Device11`, which Grand Theft Auto VI creates
+/// `ID3D12Device8`, and `ID3D12Device11`, which the game creates
 /// its device as. Each level's table is the one before plus its methods.
 const LEVEL_IIDS: [Iid; 9] = [
     guid(
@@ -94,7 +94,7 @@ pub(crate) fn is_device(iid: *const Iid) -> bool {
 }
 
 /// The interface version these layouts were checked against (2.4). Both
-/// Minecraft (March 2022) and Grand Theft Auto VI (April 2026) pass it.
+/// Minecraft (March 2022) and the game (April 2026) pass it.
 pub const CHECKED_VERSION: u32 = 0x0002_0004;
 
 /// Feature level 12_2, what the console hardware supports.
@@ -160,7 +160,7 @@ pub extern "system" fn create(
 /// queues then have the newer layouts (two more methods each; see
 /// `list` and `queue`), although the interface version stays 2.4.
 /// shortcut: the creation interface is the only sign of the newer layouts
-/// we have (Grand Theft Auto VI, April 2026, versus Minecraft, March 2022);
+/// we have (the game, April 2026, versus Minecraft, March 2022);
 /// look for a better one if a title breaks the rule.
 static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -231,6 +231,43 @@ fn user_space() -> (u64, u64) {
 
 extern "system" fn node_count(_: This) -> u32 {
     1
+}
+
+/// The console's pipeline methods (0x1b8 state on a 0x1c8 pipeline, 0x1c8 graphics pieces, 0x218
+/// compute pieces), answered as the Wine route answers them when `stream` is set
+/// (`VICTORY_STREAM_PIPELINES=1`, [`pipeline::stream_pipelines`]): `E_NOTIMPL`, with `out` left
+/// as it is. The title then makes its pipelines as on PC, through streams (0x2b0) and compute
+/// descriptions (0x58, 0x1f0) of its own shader containers. Otherwise `make` answers.
+fn console_pipeline(stream: bool, slot: usize, make: impl FnOnce() -> HRESULT) -> HRESULT {
+    if !stream {
+        return make();
+    }
+    static SAID: [std::sync::atomic::AtomicBool; 3] = [const { std::sync::atomic::AtomicBool::new(false) }; 3];
+    let which = match slot {
+        0x1b8 => 0,
+        0x1c8 => 1,
+        _ => 2,
+    };
+    if !SAID[which].swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(slot = format_args!("{slot:#x}"), "console pipeline method declined (VICTORY_STREAM_PIPELINES): the title makes stream pipelines");
+    }
+    E_NOTIMPL
+}
+
+/// Device method 0x1b8 (`crate::variant::create_variant`), or `E_NOTIMPL` (see [`console_pipeline`]).
+#[cfg(target_os = "macos")]
+extern "system" fn console_variant(this: This, base: This, count: u32, records: *const u32, iid: *const Iid, out: *mut This) -> HRESULT {
+    console_pipeline(pipeline::stream_pipelines(), 0x1b8, || crate::variant::create_variant(this, base, count, records, iid, out))
+}
+
+/// Device method 0x1c8 (`pipeline::create_unread_1c8`), or `E_NOTIMPL` (see [`console_pipeline`]).
+extern "system" fn console_graphics(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    console_pipeline(pipeline::stream_pipelines(), 0x1c8, || pipeline::create_unread_1c8(this, desc, iid, out))
+}
+
+/// Device method 0x218 (`pipeline::create_compute_pieces`), or `E_NOTIMPL` (see [`console_pipeline`]).
+extern "system" fn console_compute(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    console_pipeline(pipeline::stream_pipelines(), 0x218, || pipeline::create_compute_pieces(this, desc, iid, out))
 }
 
 /// Feature query 2: the highest of the requested feature levels we support.
@@ -424,12 +461,13 @@ static FUNCTIONS: Table<160> = {
     f[48] = queue::create_x as *const (); // 0x180
     #[cfg(target_os = "macos")]
     {
-        f[55] = crate::variant::create_variant as *const (); // 0x1b8, see native::console_state
+        f[55] = console_variant as *const (); // 0x1b8, see native::console_state
     }
-    f[57] = pipeline::create_unread_1c8 as *const (); // 0x1c8, see 0x218
+    // These three answer E_NOTIMPL with VICTORY_STREAM_PIPELINES=1 (`console_pipeline`).
+    f[57] = console_graphics as *const (); // 0x1c8, see 0x218
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::create_compute_pieces as *const (); // 0x218
+    f[67] = console_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -481,7 +519,7 @@ mod tests {
 
     #[test]
     fn newer_device_levels_are_the_same_device() {
-        // ID3D12Device11, as Grand Theft Auto VI asks for it.
+        // ID3D12Device11, as the game asks for it.
         let (hr, device) = create_as(&LEVEL_IIDS[8]);
         assert_eq!((hr, device), (S_OK, super::device()));
         let mut same = std::ptr::null();
@@ -554,6 +592,56 @@ mod tests {
         let heap = Box::new(0u8);
         assert!((config.lowest..=config.highest).contains(&(&raw const *heap as u64)));
         assert_eq!(configure_virtual_memory(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    /// By default the console's pipeline methods make pipelines (0x1c8 and 0x218 from
+    /// descriptions, 0x1b8 from a 0x1c8 one and state records).
+    #[test]
+    fn console_pipeline_methods_make_pipelines_by_default() {
+        if pipeline::stream_pipelines() {
+            return; // the switch is set for this whole test run
+        }
+        type Make = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        type Release = extern "system" fn(This) -> u32;
+        let device = device();
+        let iid = &pipeline::PIPELINE_IIDS[0];
+        // A description with no pieces in it: a pipeline without shaders.
+        let desc = [0u64; 0x80];
+        let mut made = Vec::new();
+        for offset in [0x1c8, 0x218] {
+            let mut out = std::ptr::null();
+            assert_eq!(slot::<Make>(device, offset)(device, desc.as_ptr().cast(), iid, &mut out), S_OK, "{offset:#x}");
+            assert!(!out.is_null(), "{offset:#x}");
+            made.push(out);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            type Variant = extern "system" fn(This, This, u32, *const u32, *const Iid, *mut This) -> HRESULT;
+            let records = [0u32; crate::native::console_state::RECORD_WORDS];
+            let mut out = std::ptr::null();
+            assert_eq!(slot::<Variant>(device, 0x1b8)(device, made[0], 0, records.as_ptr(), iid, &mut out), S_OK);
+            assert!(!out.is_null());
+            made.push(out);
+        }
+        for p in made {
+            slot::<Release>(p, 0x10)(p);
+        }
+    }
+
+    /// With `VICTORY_STREAM_PIPELINES=1` they answer as the Wine route does: `E_NOTIMPL`, and
+    /// nothing is made.
+    #[test]
+    fn console_pipeline_methods_decline_for_stream_pipelines() {
+        for offset in [0x1b8, 0x1c8, 0x218] {
+            let mut called = false;
+            let hr = console_pipeline(true, offset, || {
+                called = true;
+                S_OK
+            });
+            assert_eq!(hr, E_NOTIMPL, "{offset:#x}");
+            assert!(!called, "{offset:#x}");
+        }
+        assert_eq!(console_pipeline(false, 0x1c8, || S_FALSE), S_FALSE);
     }
 
     #[test]

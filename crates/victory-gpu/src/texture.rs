@@ -503,7 +503,7 @@ pub(crate) type Upload = (ID3D12Resource, u64, Vec<u32>);
 /// fewer than two.
 pub(crate) fn in_parallel(n: usize, f: impl Fn(usize) + Sync) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(1, 4).min(n);
+    let threads = victory_platform::cpu::parallelism().map_or(4, |n| n / 4).clamp(1, 4).min(n);
     if threads < 2 {
         (0..n).for_each(f);
         return;

@@ -32,7 +32,7 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
 
 /// The list interfaces up to `ID3D12GraphicsCommandList6` (the table has
 /// all their slots): those whose ids are the same as on PC, the console's
-/// own List5 and List6 (Grand Theft Auto VI asks for List6), then the
+/// own List5 and List6 (the game asks for List6), then the
 /// device child's.
 const LIST_IIDS: [Iid; 10] = [
     guid(
@@ -106,7 +106,7 @@ struct List {
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
-    /// Newer titles' lists are larger: Grand Theft Auto VI's state flush
+    /// Newer titles' lists are larger: the game's state flush
     /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
@@ -186,8 +186,7 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
 static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lists reset or released while a queue still held some of their host
-/// lists: D3D12 lets a list be reset as soon as it is submitted (Grand
-/// Theft Auto VI does, 0-21 times a world frame).
+/// lists: D3D12 lets a list be reset as soon as it is submitted (the game does, 0-21 times a world frame).
 static EARLY_RESETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cuts and early resets since the last call (the frame line).
@@ -289,7 +288,7 @@ fn restart(this: This) -> Option<std::sync::Arc<crate::host::HostList>> {
 
 /// Host lists [`restart`] left to a queue, back once they ran: the next
 /// ones it hands out (a host list and its allocators are not free to make;
-/// Grand Theft Auto VI resets up to 21 lists a frame while they are held).
+/// the game resets up to 21 lists a frame while they are held).
 #[cfg(windows)]
 static SPARE: std::sync::Mutex<Vec<crate::host::HostList>> = std::sync::Mutex::new(Vec::new());
 
@@ -497,9 +496,23 @@ extern "system" fn list_release(this: This) -> u32 {
             leave(held, uploads, state);
         }
     }
-    // Its recording holds `Rc`s of the native host: dropped under the host's lock.
+    // Its recording holds `Rc`s of the native host: dropped under the host's lock. Its upload
+    // memory may still be read by work a queue was given: retired by the last release, which
+    // only `release_boxed_before` knows is the last.
     #[cfg(target_os = "macos")]
-    return crate::native::glue::locked(|| object::release_boxed::<List>(this));
+    {
+        // The blocks go back through the same path as `reset` (`glue::retire`), outside the
+        // host's lock: with `VICTORY_SUBMIT_THREAD` that queues them behind the list's own
+        // pending submit instead of handing them to the arena while it is still queued.
+        let mut blocks = Vec::new();
+        let r = crate::native::glue::locked(|_| {
+            object::release_boxed_before::<List>(this, |list| {
+                blocks = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+            })
+        });
+        retire(blocks);
+        return r;
+    }
     #[cfg(not(target_os = "macos"))]
     return object::release_boxed::<List>(this);
 }
@@ -532,7 +545,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         drop(state);
         leave(held, uploads, old);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    retire(uploads);
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop(uploads);
     crate::pipeline::bound(pipeline);
     #[cfg(target_os = "macos")]
@@ -620,6 +635,27 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(target_os = "macos")]
+    if count > 0 {
+        crate::native::glue::barrier_with(this, || {
+            if barriers.is_null() {
+                return format!("ResourceBarrier x{count} (null)");
+            }
+            // SAFETY: the title passes `count` barriers.
+            let list = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+            let kinds: Vec<String> = list
+                .iter()
+                .map(|b| match b.kind {
+                    0 => format!("transition {:p} {:#x}->{:#x}", b.first, b.second >> 32, b.last & 0xffff_ffff),
+                    1 => format!("aliasing {:p}", b.first),
+                    2 if b.first.is_null() => "uav (null: every UAV)".to_string(),
+                    2 => format!("uav {:p}", b.first),
+                    k => format!("kind {k}"),
+                })
+                .collect();
+            format!("ResourceBarrier {kinds:?}")
+        });
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1195,6 +1231,12 @@ pub(crate) fn win64_methods() -> Vec<usize> {
     Vec::new()
 }
 
+/// See [`crate::object::method_sigs`].
+pub(crate) fn method_sigs() -> Vec<(usize, &'static str)> {
+    // `clear_dsv(this, handle, flags, depth, stencil, count, rects)`.
+    vec![(clear_dsv as *const () as usize, "iiifiii>v")]
+}
+
 fn clear_dsv_impl(
     this: This,
     handle: u64,
@@ -1333,7 +1375,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     {
         // shortcut: the D3D12 host runs the counts as groups, so the threads
         // past them write where they should not (the native host's crash in
-        // Grand Theft Auto VI's prologue); give it the native host's
+        // the game's prologue); give it the native host's
         // translation (`Options::thread_counts`) before relying on it.
         if threads {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1442,7 +1484,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 /// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
 /// owns until it is reset, which the CPU writes and the GPU reads at the
-/// same address; null on failure. Grand Theft Auto VI's BVH builder puts
+/// same address; null on failure. the game's BVH builder puts
 /// its instance descriptions there (and wrote through our old
 /// `E_NOTIMPL` as a pointer).
 extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
@@ -1472,14 +1514,27 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// reset. On Windows it lies in [4 GiB, 2^40), where translated shaders
 /// find title memory by address (`crate::memory`; the console's GPU
 /// addresses have 40 bits), and is a buffer of its own to the host copies
-/// (`crate::shadow`), so its copy is exactly it.
+/// (`crate::shadow`), so its copy is exactly it. On macOS it lies there too,
+/// carved from the upload arena's pools (`crate::native::arena`), which the
+/// native host's pool table shows at their own addresses: the GPU reads it
+/// through the buffer over its pool, and shaders through the page table made
+/// from the table's mappings.
 struct Upload {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     at: usize,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     len: usize,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     block: Vec<u8>,
+}
+
+/// Upload blocks a list gave back, kept until the GPU is past all work
+/// queues were given so far (as `leave` keeps them on Windows).
+#[cfg(target_os = "macos")]
+fn retire(uploads: Vec<Upload>) {
+    if !uploads.is_empty() {
+        crate::native::glue::retire(Box::new(uploads));
+    }
 }
 
 impl Upload {
@@ -1521,7 +1576,16 @@ impl Upload {
         Some(Upload { at, len })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn new(len: usize) -> Option<Upload> {
+        let (at, len) = crate::native::arena::arena()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(len)?;
+        Some(Upload { at, len })
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn new(len: usize) -> Option<Upload> {
         Some(Upload {
             block: vec![0; len],
@@ -1529,10 +1593,21 @@ impl Upload {
     }
 
     fn start(&self) -> *mut u8 {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.at as *mut u8;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         return self.block.as_ptr().cast_mut();
+    }
+}
+
+/// Back to the arena: only once the GPU is past every use of it (`retire`).
+#[cfg(target_os = "macos")]
+impl Drop for Upload {
+    fn drop(&mut self) {
+        crate::native::arena::arena()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free(self.at, self.len);
     }
 }
 
@@ -1563,6 +1638,53 @@ pub(crate) static UPLOADS: [std::sync::atomic::AtomicU64; 2] =
 /// the pipeline; depth bounds, depth order and shading rate hints): any
 /// arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// Newer lists' 0x470 `(u64)`, called from the game's state flush: the console's pipeline flush, by
+/// its use. A barrier with `VICTORY_FLUSH_IS_BARRIER=1` (default: ignored, as before).
+extern "system" fn flush_x(this: This, arg: u64) {
+    #[cfg(target_os = "macos")]
+    crate::native::glue::flush_x(this, arg);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (this, arg);
+}
+
+/// The enhanced barrier groups (`VICTORY_TRACE_DISPATCHES`): each group's type and its barriers'
+/// sync and access words (global: 16 bytes; texture: then layouts and the resource; buffer: 40
+/// bytes with the resource, offset and size).
+#[cfg(target_os = "macos")]
+fn describe_barrier_groups(count: u32, groups: *const u8) -> String {
+    if groups.is_null() {
+        return format!("groups x{count} (null)");
+    }
+    // SAFETY: the title passes `count` groups of 16 bytes: type, count, pointer.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<[u32; 4]>(), count as usize) };
+    let mut out = Vec::new();
+    for g in groups {
+        let (kind, n, at) = (g[0], g[1] as usize, (u64::from(g[3]) << 32 | u64::from(g[2])) as *const u8);
+        let (name, size) = match kind {
+            0 => ("global", 16),
+            1 => ("texture", 64),
+            2 => ("buffer", 40),
+            _ => ("unknown", 16),
+        };
+        if at.is_null() || n == 0 || n > 64 {
+            out.push(format!("{name} x{n}"));
+            continue;
+        }
+        for i in 0..n {
+            // SAFETY: the title passes `n` barriers of the type's size.
+            let w = unsafe { std::slice::from_raw_parts(at.add(i * size).cast::<u32>(), size / 4) };
+            let words = format!("sync {:#x}->{:#x} access {:#x}->{:#x}", w[0], w[1], w[2], w[3]);
+            let more = match kind {
+                1 => format!(" layout {:#x}->{:#x} res {:#x}", w[4], w[5], u64::from(w[7]) << 32 | u64::from(w[6])),
+                2 => format!(" res {:#x} at {:#x}+{:#x}", u64::from(w[5]) << 32 | u64::from(w[4]), u64::from(w[7]) << 32 | u64::from(w[6]), u64::from(w[9]) << 32 | u64::from(w[8])),
+                _ => String::new(),
+            };
+            out.push(format!("{name} {words}{more}"));
+        }
+    }
+    format!("groups {out:?}")
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -1797,10 +1919,59 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
-    pub(super) use super::ignored_state as clear_unordered_float;
-    pub(super) use super::ignored_state as clear_unordered_uint;
+    /// `DispatchMesh(x, y, z)`: with `VICTORY_STREAM_PIPELINES=1` the bound mesh pipeline runs
+    /// (stream mesh pipelines, `glue::dispatch_mesh`); otherwise it is counted and dropped.
+    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        if !crate::pipeline::stream_pipelines() {
+            return super::draw(this);
+        }
+        super::count_draw();
+        glue::dispatch_mesh(this, x, y, z);
+    }
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`: as [`dispatch_mesh`] with `x`
+    /// groups. shortcut: an indirect one is counted and dropped.
+    pub(super) extern "system" fn dispatch_mesh_x(this: This, x: u32, _flags: u64, indirect: u64, _payload: u64) {
+        if !crate::pipeline::stream_pipelines() || indirect != 0 {
+            return super::draw(this);
+        }
+        super::count_draw();
+        glue::dispatch_mesh(this, x, 1, 1);
+    }
+    /// `ClearUnorderedAccessViewUint(GPU handle, CPU handle, resource, values, rectangle count,
+    /// rectangles)`: the view at the CPU handle cleared on the GPU, in order with the list's work
+    /// (`VICTORY_UAV_CLEARS=0`: ignored, as before).
+    pub(super) extern "system" fn clear_unordered_uint(
+        this: This,
+        _gpu: u64,
+        cpu: u64,
+        _resource: This,
+        values: *const [u32; 4],
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        clear_unordered(this, cpu, values, false, items(rects, count));
+    }
+    /// `ClearUnorderedAccessViewFloat`, the same with four floats.
+    pub(super) extern "system" fn clear_unordered_float(
+        this: This,
+        _gpu: u64,
+        cpu: u64,
+        _resource: This,
+        values: *const [u32; 4],
+        count: u32,
+        rects: *const super::Rect,
+    ) {
+        clear_unordered(this, cpu, values, true, items(rects, count));
+    }
+    fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, rects: &[super::Rect]) {
+        if !crate::native::list::uav_clears() {
+            return;
+        }
+        // SAFETY: the title passes four values (null is tolerated).
+        if let Some(&values) = unsafe { values.as_ref() } {
+            glue::clear_unordered(this, cpu, values, float, rects);
+        }
+    }
 
     /// `(count, handles, one range, depth)`: with one range, the handles follow the first at the
     /// render target view size (128 bytes).
@@ -1859,7 +2030,7 @@ mod state {
     /// `D3D12_INDEX_BUFFER_VIEW`: address, size, format (DXGI `R32_UINT` is 42).
     pub(super) extern "system" fn index_buffer(this: This, view: *const (u64, u32, u32)) {
         // SAFETY: the title passes a view or null.
-        glue::index_buffer(this, unsafe { view.as_ref() }.map(|v| (v.0, v.2 == 42)));
+        glue::index_buffer(this, unsafe { view.as_ref() }.map(|v| (v.0, v.1, v.2 == 42)));
     }
     /// `D3D12_VERTEX_BUFFER_VIEW`: address, size, stride.
     pub(super) extern "system" fn vertex_buffers(
@@ -1949,6 +2120,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1998,7 +2170,7 @@ extern "system" fn dropped_mesh_x(this: This, _x: u32, _flags: u64, indirect: u6
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. Grand Theft Auto VI's signatures (title+0x2479466, 2026-11-24)
+/// offset)`. the game's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
 /// 105 (stride 12: the three group counts; its flags live in the
@@ -2115,6 +2287,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 extern "system" fn dispatch(_: This) {
@@ -2122,6 +2295,16 @@ extern "system" fn dispatch(_: This) {
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Draws and compute dispatches recorded so far, for the statistics (`take_counts` resets its own).
+static TOTALS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Draws (any kind, mesh and indirect included) and compute dispatches recorded so far.
+#[cfg(target_os = "macos")]
+pub(crate) fn totals() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TOTALS[0].load(Relaxed), TOTALS[1].load(Relaxed))
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.
@@ -2137,6 +2320,10 @@ pub(crate) fn take_counts() -> (u64, u64) {
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(target_os = "macos")]
+    if count > 0 {
+        crate::native::glue::barrier_with(this, || describe_barrier_groups(count, _groups));
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2274,7 +2461,7 @@ const MORE_METHODS: [(usize, *const ()); 12] = [
 /// base list, after the clears (0x198/0x1a0 as before) and before
 /// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
 /// on is two later (taken here as starting exactly at 0x1d8). Inferred from
-/// Grand Theft Auto VI's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+/// the game's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
 /// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
 /// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
 const fn newer_slot(slot: usize) -> usize {
@@ -2284,11 +2471,11 @@ const fn newer_slot(slot: usize) -> usize {
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from Grand Theft Auto VI's state flush with its result unused.
+/// called from the game's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, flush_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2519,7 +2706,7 @@ mod tests {
             (at(0x18), at(0x28), at(0x30))
         };
         assert!(put >= draw_limit && put >= api_limit);
-        // The console's ID3D12GraphicsCommandList6, as Grand Theft Auto VI asks.
+        // The console's ID3D12GraphicsCommandList6, as the game asks.
         let mut same = null;
         assert_eq!(list_query(list, &LIST_IIDS[7], &mut same), S_OK);
         assert_eq!(same, list);
@@ -2533,10 +2720,17 @@ mod tests {
         // shaders find title memory), gone at reset.
         let p = allocate_upload(list, 40, 0x100);
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         assert!((1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
+        // macOS: the native host finds it by address, as the same bytes.
+        #[cfg(target_os = "macos")]
+        {
+            let pools = crate::native::glue::pools();
+            let (_, at) = pools.resolve(p as u64, 40).expect("a pool");
+            assert_eq!(at, p.cast_const());
+        }
         assert!(
             allocate_upload(list, 8, 0x30).is_null(),
             "not a power of two"
@@ -2549,8 +2743,84 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Gone once the GPU is past what queues were given (other tests may
+        // have given some).
+        #[cfg(target_os = "macos")]
+        {
+            let start = std::time::Instant::now();
+            while kept(p) {
+                assert!(start.elapsed().as_secs() < 10, "upload block kept");
+                crate::native::glue::with_title(|t| t.drop_retired());
+                std::thread::yield_now();
+            }
+        }
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// Whether the upload memory at `p` is still the list's (retired, not yet given back).
+    #[cfg(target_os = "macos")]
+    fn kept(p: *mut u8) -> bool {
+        let arena = crate::native::arena::arena()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !arena.is_free(p as usize)
+    }
+
+    /// Two releases at once of a list with two references could both see two references, so
+    /// neither retired its upload memory and the last freed it at once, under queued work. The
+    /// release that frees the list retires it now, whichever thread that is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_list_released_from_two_threads_retires_its_upload_memory() {
+        use crate::native::glue;
+        let null = std::ptr::null();
+        if glue::with_title(|_| ()).is_none() {
+            eprintln!("skipped: no Metal device");
+            return;
+        }
+        let (mut allocator, mut list, mut fence) = (null, null, null);
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let hr = create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list);
+        assert_eq!(hr, S_OK);
+        let iid = &crate::fence::FENCE_IIDS[0];
+        assert_eq!(crate::fence::create(null, 0, 0, iid, &mut fence), S_OK);
+        // A queue held behind a wait for the fence: nothing it was given has run.
+        static QUEUE: u8 = 0;
+        let queue: This = (&raw const QUEUE).cast();
+        glue::queue_wait(queue, fence, 1);
+        let p = allocate_upload(list, 64, 16);
+        assert!(kept(p));
+        object::add_ref(list);
+        let barrier = std::sync::Barrier::new(2);
+        let at = list as usize;
+        let left: u32 = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        list_release(at as This)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(left, 1, "one release left one reference, the other none");
+        assert!(kept(p), "freed under queued work");
+        glue::fence_signal(fence, 1);
+        let start = std::time::Instant::now();
+        while kept(p) {
+            assert!(start.elapsed().as_secs() < 10, "upload memory kept");
+            glue::with_title(|t| t.drop_retired());
+            std::thread::yield_now();
+        }
+        glue::queue_released(queue);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(fence), 0);
         assert_eq!(release(allocator), 0);
     }
 

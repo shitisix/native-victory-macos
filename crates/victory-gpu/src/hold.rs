@@ -2,7 +2,7 @@
 //!
 //! The console's lists wait on memory values (`Wait32BitValueX`,
 //! `Wait64BitValueX`) that lists on other queues write at their end
-//! (`Write32/64BitValueBottomOfPipeX`): Grand Theft Auto VI's four compute
+//! (`Write32/64BitValueBottomOfPipeX`): the game's four compute
 //! queues start each list with a wait for the frame's value of a word that
 //! a graphics list writes, and some lists wait again after their first
 //! commands. Our submissions run to completion when the title makes them,
@@ -84,6 +84,11 @@ pub(crate) struct Pumped {
     /// Of those, segments that had waited (not run when submitted): their
     /// queue and how long.
     pub(crate) waited: Vec<(usize, Duration)>,
+    /// Fence waits that had held their queue (not met when queued): how long.
+    pub(crate) fence_waited: Vec<Duration>,
+    /// Segments let go by [`World::ahead`] (ordered behind their writers on
+    /// the GPU, not waited for): how long each had been held.
+    pub(crate) by_order: Vec<Duration>,
     /// Tokens of fence waits popped from the queues during this pump.
     pub(crate) retired_waits: Vec<usize>,
     /// Waits with a comparison we do not know (taken as holding).
@@ -117,9 +122,19 @@ pub(crate) struct World<'a, S> {
     pub(crate) read: &'a dyn Fn(u64, u8) -> Option<u64>,
     /// A fence's value.
     pub(crate) fence: &'a dyn Fn(usize) -> u64,
+    /// Whether a wait that does not hold in memory now will hold once work
+    /// already on the GPU has run (its value written by a bottom-of-pipe
+    /// write the host committed and the GPU has not finished): the piece then
+    /// runs at once, ordered behind that work on the GPU.
+    pub(crate) ahead: &'a dyn Fn(&ValueWait) -> bool,
+    /// Whether a segment may run apart from its waits: false while a pipeline one of its
+    /// dispatches was recorded with is still being made (`native::list::LaterCompute`). It is
+    /// held, and everything behind it on its queue, as a wait that does not hold is.
+    pub(crate) runnable: &'a dyn Fn(&S) -> bool,
     /// Runs a piece (a queue, its segments in order) to completion, the
-    /// bottom-of-pipe writes included.
-    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
+    /// bottom-of-pipe writes included; with the waits that let it go only by
+    /// [`Self::ahead`], for the runner to order it behind their writers.
+    pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>, Vec<ValueWait>),
     /// Attempts a signal or ordered action; false leaves it at the FIFO head for retry.
     pub(crate) signal: &'a mut dyn FnMut(usize, u64) -> bool,
 }
@@ -142,20 +157,26 @@ impl<S> Held<S> {
             let mut moved = false;
             for (queue, items) in &mut self.queues {
                 let mut piece = Vec::new();
+                let mut ordered = Vec::new();
                 loop {
                     let ready = match items.front_mut() {
                         None => false,
-                        Some((Item::Segment(_, waits), since, fresh)) => {
-                            let mut ok = true;
+                        Some((Item::Segment(segment, waits), since, fresh)) => {
+                            let mut ok = (w.runnable)(segment);
+                            let mut ahead = Vec::new();
                             for wait in waits.iter() {
                                 match wait.holds(w.read) {
                                     Some(true) => {}
+                                    Some(false) if (w.ahead)(wait) => ahead.push(*wait),
                                     Some(false) => ok = false,
                                     None => done.unknown += 1,
                                 }
                             }
                             if !ok {
                                 *fresh = false;
+                            } else if !ahead.is_empty() {
+                                done.by_order.push(since.elapsed());
+                                ordered.extend(ahead);
                             } else if !*fresh {
                                 done.waited.push((*queue, since.elapsed()));
                             }
@@ -165,15 +186,17 @@ impl<S> Held<S> {
                         // it runs first.
                         Some((Item::Signal(token, value), ..)) => {
                             if !piece.is_empty() {
-                                (w.run)(*queue, std::mem::take(&mut piece));
+                                (w.run)(*queue, std::mem::take(&mut piece), std::mem::take(&mut ordered));
                                 done.pieces += 1;
                             }
                             (w.signal)(*token, *value)
                         }
-                        Some((Item::FenceWait(fence, value), _, fresh)) => {
+                        Some((Item::FenceWait(fence, value), since, fresh)) => {
                             let ok = (w.fence)(*fence) >= *value;
                             if !ok {
                                 *fresh = false;
+                            } else if !*fresh {
+                                done.fence_waited.push(since.elapsed());
                             }
                             ok
                         }
@@ -192,7 +215,7 @@ impl<S> Held<S> {
                     }
                 }
                 if !piece.is_empty() {
-                    (w.run)(*queue, piece);
+                    (w.run)(*queue, piece, ordered);
                     done.pieces += 1;
                 }
             }
@@ -218,6 +241,16 @@ impl<S> Held<S> {
                 Some((*q, items.len(), since.elapsed(), unmet))
             })
             .collect()
+    }
+
+    /// Every segment held, queue by queue.
+    pub(crate) fn segments(&self) -> impl Iterator<Item = &S> {
+        self.queues.iter().flat_map(|(_, items)| {
+            items.iter().filter_map(|(item, ..)| match item {
+                Item::Segment(s, _) => Some(s),
+                _ => None,
+            })
+        })
     }
 
     /// Whether no queue holds anything.
@@ -271,7 +304,7 @@ mod tests {
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>) -> Pumped {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
         let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
-        let mut run = |q: usize, segments: Vec<&'static str>| {
+        let mut run = |q: usize, segments: Vec<&'static str>, _: Vec<ValueWait>| {
             let mut f = fake.borrow_mut();
             for s in &segments {
                 for (a, v) in f.writes.get(s).cloned().unwrap_or_default() {
@@ -286,7 +319,7 @@ mod tests {
             f.log.push(format!("signal {fence} {value}"));
             true
         };
-        held.pump(&mut World { read: &read, fence: &fence, run: &mut run, signal: &mut signal })
+        held.pump(&mut World { read: &read, fence: &fence, ahead: &|_| false, runnable: &|_| true, run: &mut run, signal: &mut signal })
     }
 
     #[test]
@@ -303,7 +336,9 @@ mod tests {
                 checked.borrow_mut().push(token);
                 value.get()
             },
-            run: &mut |_, _| unreachable!(),
+            ahead: &|_| false,
+            runnable: &|_| true,
+            run: &mut |_, _, _| unreachable!(),
             signal: &mut |_, _| unreachable!(),
         };
         for _ in 0..2 {
@@ -328,13 +363,13 @@ mod tests {
         held.push(2, Item::Segment("independent", vec![]));
         let log = RefCell::new(Vec::new());
         let ready = std::cell::Cell::new(false);
-        let mut run = |_, pieces: Vec<&'static str>| log.borrow_mut().extend(pieces);
+        let mut run = |_, pieces: Vec<&'static str>, _| log.borrow_mut().extend(pieces);
         let mut signal = |_, _| {
             if !ready.get() { return false; }
             log.borrow_mut().push("present");
             true
         };
-        let mut world = World { read: &|_, _| None, fence: &|_| 0, run: &mut run, signal: &mut signal };
+        let mut world = World { read: &|_, _| None, fence: &|_| 0, ahead: &|_| false, runnable: &|_| true, run: &mut run, signal: &mut signal };
         held.pump(&mut world);
         assert_eq!(*log.borrow(), ["render", "independent"]);
         ready.set(true);
@@ -366,11 +401,13 @@ mod tests {
         let mut ran = Vec::new();
         let read = |_, _| None;
         let fence = |_| 0;
-        let mut run = |q, segs: Vec<&'static str>| ran.push((q, segs));
+        let mut run = |q, segs: Vec<&'static str>, _| ran.push((q, segs));
         let mut signal = |_, _| true;
         let p = held.pump(&mut World {
             read: &read,
             fence: &fence,
+            ahead: &|_| false,
+            runnable: &|_| true,
             run: &mut run,
             signal: &mut signal,
         });
@@ -399,6 +436,39 @@ mod tests {
         assert_eq!((p.pieces, p.segments, p.waited.len()), (2, 2, 1));
         assert_eq!(p.waited[0].0, 2);
         assert!(!held.holds_work(2));
+    }
+
+    /// A segment whose dispatch's pipeline is still being made holds its queue, the signal behind
+    /// it included, as an unmet wait does; other queues go on, and it runs once it may.
+    #[test]
+    fn a_segment_that_may_not_run_yet_holds_its_queue_and_signal() {
+        let fake = RefCell::new(Fake::default());
+        let mut held = Held::default();
+        held.push(1, Item::Segment("dispatch", vec![]));
+        held.push(1, Item::Signal(5, 1));
+        held.push(2, Item::Segment("other", vec![]));
+        let ready = std::cell::Cell::new(false);
+        let mut go = |held: &mut Held<&'static str>| {
+            let read = |_, _| None;
+            let fence = |_| 0;
+            let mut run = |q: usize, segments: Vec<&'static str>, _: Vec<ValueWait>| {
+                fake.borrow_mut().log.push(format!("q{q}: {}", segments.join(" ")))
+            };
+            let mut signal = |fence: usize, value: u64| {
+                fake.borrow_mut().log.push(format!("signal {fence} {value}"));
+                true
+            };
+            let runnable = |s: &&'static str| *s != "dispatch" || ready.get();
+            held.pump(&mut World { read: &read, fence: &fence, ahead: &|_| false, runnable: &runnable, run: &mut run, signal: &mut signal })
+        };
+        go(&mut held);
+        assert_eq!(fake.borrow().log, ["q2: other"]);
+        assert!(held.holds_work(1));
+        assert_eq!(held.segments().count(), 1);
+        ready.set(true);
+        go(&mut held);
+        assert_eq!(fake.borrow().log, ["q2: other", "q1: dispatch", "signal 5 1"]);
+        assert!(held.is_empty());
     }
 
     #[test]

@@ -239,7 +239,7 @@ fn pump(held: &mut Holding, why: Why) {
     let fence = |f: usize| crate::fence::value(f as This);
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
-    let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
+    let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>, _: Vec<crate::hold::ValueWait>| {
         let lists: Vec<&crate::host::HostList> = segments.iter().map(|s| &**s).collect();
         let at = std::time::Instant::now();
         host.execute(&lists);
@@ -255,6 +255,8 @@ fn pump(held: &mut Holding, why: Why) {
     let pumped = held.pump(&mut crate::hold::World {
         read: &read,
         fence: &fence,
+        ahead: &|_| false,
+        runnable: &|_| true,
         run: &mut run,
         signal: &mut signal,
     });
@@ -436,7 +438,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// The queue's later work waits until the fence reaches `value`.
 ///
 /// shortcut: the fence is not kept alive while the queue waits for it;
-/// Grand Theft Auto VI makes no queue wait for a fence.
+/// the game makes no queue wait for a fence.
 extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -511,11 +513,38 @@ impl Written {
     }
 }
 
-/// Frames presented so far.
+/// Frames presented so far (title frames: `PresentX` calls).
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn presented() -> u64 {
+/// Title frames presented so far.
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
+}
+
+/// The first title frame of the world (0: not yet): the first with more than [`WORLD_DRAWS`]
+/// draws handed to the host. Boot, menus and loading screens present a number of frames that
+/// changes from run to run (a run reached frame 1,817 at 80 s, another 1,614 at 160 s), so a
+/// place in the game is a count of frames from here (`VICTORY_KEYS` `w<frame>`).
+static WORLD: AtomicU64 = AtomicU64::new(0);
+/// Menus and loading screens draw a few dozen times a frame; the world thousands.
+#[cfg(target_os = "macos")]
+const WORLD_DRAWS: u64 = 500;
+
+#[cfg(target_os = "macos")]
+fn note_world(frame: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let encoded = crate::native::glue::draw_counts().1;
+    let drawn = encoded.saturating_sub(LAST.swap(encoded, Ordering::Relaxed));
+    if drawn > WORLD_DRAWS && WORLD.compare_exchange(0, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(frame, drawn, "the world's first title frame (VICTORY_KEYS w<frame> count from here)");
+        victory_platform::frame::world_started();
+    }
+}
+
+/// Title frames since the world's first ([`WORLD`]); `None` before it.
+pub fn world_frames() -> Option<u64> {
+    let first = WORLD.load(Ordering::Relaxed);
+    (first != 0).then(|| FRAMES.load(Ordering::Relaxed).saturating_sub(first))
 }
 
 /// Bytes of this process's memory, false if they cannot be read.
@@ -684,11 +713,15 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(target_os = "macos"))]
     let _ = this;
+    victory_platform::frame::mark_frame();
+    let _call = victory_platform::frame::Span::new(victory_platform::frame::Col::PresentCall);
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
     pump_held(Why::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(target_os = "macos")]
+    note_world(frame);
     if frame <= 4 {
         tracing::info!(frame, "PresentX");
     }
@@ -840,7 +873,7 @@ const PAGE: u64 = 64 << 10;
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
-/// batches' addresses. Grand Theft Auto VI streams textures into pool pages
+/// batches' addresses. the game streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once.
 ///
@@ -933,7 +966,7 @@ const METHODS: [(usize, *const ()); 16] = [
 /// Newer titles' queues have two more methods before Signal, which moved
 /// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
 /// starting exactly at 0x70, the methods before it kept in place).
-/// Inferred from Grand Theft Auto VI's calls: Signal 0x80 `(fence,
+/// Inferred from the game's calls: Signal 0x80 `(fence,
 /// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
 /// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
 /// lists, token, flags)` (title+0x24821dd).
@@ -1058,7 +1091,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
-    /// Grand Theft Auto VI's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
+    /// the game's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
         let null = std::ptr::null();
