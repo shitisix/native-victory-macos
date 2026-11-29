@@ -9,7 +9,7 @@
 
 use crate::descriptor::View;
 use std::collections::HashMap;
-use victory_backend::resources::{Address, BorderColor, Filter, Format, SamplerDesc};
+use victory_backend::resources::{Address, BorderColor, Compare, Filter, Format, SamplerDesc};
 
 /// A registered resource: title address and size for buffers, the native texture for images.
 pub(super) enum Res<T> {
@@ -20,10 +20,13 @@ pub(super) enum Res<T> {
 /// What a heap entry holds, in backend terms.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decoded {
-    /// A raw buffer SRV, UAV or CBV: `size` bytes at title address `addr`.
+    /// A buffer SRV, UAV or CBV: `size` bytes at title address `addr`, plus an optional
+    /// `(format, writable)` `texture_buffer` view for `buffer_load_format_*` /
+    /// `buffer_store_format_*`.
     Buffer {
         addr: u64,
         size: u32,
+        typed: Option<(Format, bool)>,
     },
     /// A texture SRV or UAV of a registered resource: optional `(first, count)` mip and array-slice
     /// ranges and an optional format override. A count of `u32::MAX` includes every remaining mip
@@ -125,6 +128,68 @@ pub fn format(dxgi: u32) -> Option<Format> {
     })
 }
 
+/// The view-stride table's dword for `view` (`victory_shader::emit`, "Buffer views at computed
+/// heap indices"; what `descriptor::host::view_stride` and `view_kind` give the D3D12 host): a
+/// buffer view's element size in bytes (its structure stride, 4 for a raw view or a constant
+/// buffer, else its format's element size; at least 1), with `VIEW_INTEGER` (and `VIEW_SIGNED`)
+/// for a typed view of an integer format. 0 for anything [`decode`] makes no buffer of: a shader
+/// that takes a buffer at a heap index it computes reads the null view there.
+pub(super) fn stride_word<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> u32 {
+    use victory_shader::emit::{VIEW_F16, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+    // 16-bit float views (`R16G16B16A16_FLOAT`, `R16G16_FLOAT`, `R16_FLOAT`): shaders round their
+    // stores themselves.
+    let half = |format: u32| if matches!(crate::resource::pc_format(format), 10 | 34 | 54) { VIEW_F16 } else { 0 };
+    let buffer = |r: &usize| matches!(resources.get(r), Some(Res::Buffer(..)));
+    let (format, stride, flags) = match view {
+        View::Constant(..) => return 4,
+        View::Shader(r, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[7], d[8]),
+        View::Unordered(r, _, Some(d)) if d[1] == BUFFER && buffer(r) => (d[0], d[5], d[8]),
+        View::Placed(true, res, d) if res[0] == BUFFER => (d[0], d[5], d[8]),
+        View::Placed(false, res, d) if res[0] == BUFFER => (d[0], d[7], d[8]),
+        // A whole buffer: raw.
+        View::Shader(r, None) | View::Unordered(r, _, None) if buffer(r) => return 4,
+        // A texture view: no stride, only its format's bit.
+        View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => return half(d[0]),
+        View::Placed(_, _, d) if d.len() >= 10 => return half(d[0]),
+        _ => return 0,
+    };
+    if stride > 0 {
+        return stride & VIEW_STRIDE_BITS;
+    }
+    if flags & FLAG_RAW != 0 {
+        return 4;
+    }
+    let format = crate::resource::pc_format(format);
+    let element = crate::resource::element(format).map_or(0, |(bytes, _)| bytes).max(1) as u32;
+    // `UINT` and `SINT` formats (the D3D12 host's `integer_format`).
+    let kind = match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    };
+    element | kind | half(format)
+}
+
+/// The view-address table's four dwords for `view` (`victory_shader::emit`, "View addresses"; what
+/// `descriptor::host::write_address` gives the D3D12 host): a texture view's size fields
+/// (`descriptor::texture_words`), a buffer view's title address (dword 0 the low half, dword 1 bits
+/// 0-15 the high), zeros for anything else. A view of an object the host has no texture for (one the
+/// title released) gives zeros: its description is not read.
+pub(super) fn address_words<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> [u32; 4] {
+    let texture = match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => matches!(resources.get(r), Some(Res::Texture(_))),
+        View::Placed(..) => true,
+        _ => false,
+    };
+    if texture && let Some(words) = crate::descriptor::texture_words(view) {
+        return words;
+    }
+    match decode(view, resources) {
+        Some(Decoded::Buffer { addr, .. }) => [addr as u32, (addr >> 32) as u32 & 0xFFFF, 0, 0],
+        _ => [0; 4],
+    }
+}
+
 /// Object and placed views have the same SRV/UAV union layout.
 fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> {
     let (mips, layers) = if unordered {
@@ -132,7 +197,14 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
     } else {
         ((d[4], d[5]), (d[6], d[7]))
     };
-    let format = format(d[0]);
+    // The stencil of a depth and stencil texture (X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT
+    // and the console's 120 for the first): a shader view only. The console's shaders read it
+    // in g (`image_load` dmask 0x2); the host makes an X32_Stencil8 view that gives it there.
+    let format = if !unordered && matches!(crate::resource::pc_format(d[0]), 22 | 47) {
+        Some(Format::S8Plane)
+    } else {
+        format(d[0])
+    };
     let slices = if d[1] == TEXTURE_2D_ARRAY {
         // An empty or unrepresentable array view must not fall back to the whole texture.
         if layers.1 == 0 || mips.1 == 0 || format.is_none() {
@@ -150,6 +222,52 @@ fn texture_view(resource: usize, unordered: bool, d: &[u32]) -> Option<Decoded> 
     })
 }
 
+/// The `texture_buffer` format for a buffer SRV or UAV when shaders may access it through
+/// `buffer_load_format_*` / `buffer_store_format_*`.
+fn buffer_typed_format(dxgi: u32, stride: u32, flags: u32, writable: bool) -> Option<(Format, bool)> {
+    if flags & FLAG_RAW != 0 {
+        return None;
+    }
+    let fmt = if stride > 0 {
+        // Guess: on RDNA2 a structured buffer V# of 4-, 8-, or 16-byte elements carries a 1-, 2-,
+        // or 4-dword 32-bit data format, so shaders may access it with `buffer_load_format_*` or
+        // `buffer_store_format_*` as well as `buffer_load_dword*` / `buffer_store_dword*`.
+        match stride {
+            4 => Format::R32Float,
+            8 => Format::Rg32Float,
+            16 => Format::Rgba32Float,
+            _ => return None,
+        }
+    } else {
+        match crate::resource::pc_format(dxgi) {
+            // Signed 32-bit integer buffer views have the same 32-bit lane width as unsigned;
+            // typed-buffer-only DXGI formats stay out of `format` so texture/RTV decoding keeps
+            // its own supported-format set.
+            4 => Format::Rgba32Uint,
+            12 => Format::Rgba16Uint,
+            18 => Format::Rg32Uint,
+            25 => Format::Rgb10a2Uint,
+            31 => Format::Rgba8Snorm,
+            37 => Format::Rg16Snorm,
+            43 => Format::R32Uint,
+            58 => Format::R16Snorm,
+            63 => Format::R8Snorm,
+            _ => format(dxgi)?,
+        }
+    };
+    Some((fmt, writable))
+}
+
+/// A buffer UAV's DXGI format, structure stride and flags (what its element is), for
+/// `ClearUnorderedAccessView*`; `None` for anything else.
+pub(super) fn unordered_buffer_element(view: &View) -> Option<(u32, u32, u32)> {
+    match view {
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => Some((d[0], d[5], d[8])),
+        View::Placed(true, res, d) if res[0] == BUFFER => Some((d[0], d[5], d[8])),
+        _ => None,
+    }
+}
+
 pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Option<Decoded> {
     let buffer_base = |r: &usize| match resources.get(r)? {
         Res::Buffer(addr, _) => Some(*addr),
@@ -159,6 +277,7 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
         View::Constant(addr, size) => Some(Decoded::Buffer {
             addr: *addr,
             size: *size,
+            typed: None,
         }),
         // SRV words: format, dimension, mapping, pad, then the union (buffer: first element (8
         // bytes), count, stride, flags; 2D: first mip, mip count).
@@ -166,7 +285,8 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             let base = buffer_base(r)?;
             let first = u64::from(d[4]) | u64::from(d[5]) << 32;
             let (addr, size) = buffer_view(base, d[0], d[7], d[8], first, d[6])?;
-            Some(Decoded::Buffer { addr, size })
+            let typed = buffer_typed_format(d[0], d[7], d[8], false);
+            Some(Decoded::Buffer { addr, size, typed })
         }
         // UAV words: format, dimension, then the union (buffer: first element (8 bytes), count,
         // stride, counter offset (8 bytes), flags; 2D: mip slice, plane).
@@ -174,7 +294,8 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             let base = buffer_base(r)?;
             let first = u64::from(d[2]) | u64::from(d[3]) << 32;
             let (addr, size) = buffer_view(base, d[0], d[5], d[8], first, d[4])?;
-            Some(Decoded::Buffer { addr, size })
+            let typed = buffer_typed_format(d[0], d[5], d[8], true);
+            Some(Decoded::Buffer { addr, size, typed })
         }
         View::Placed(unordered, res, d) if res[0] == BUFFER => {
             let base = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -182,11 +303,13 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             if *unordered {
                 let first = u64::from(w[2]) | u64::from(w[3]) << 32;
                 let (addr, size) = buffer_view(base, w[0], w[5], w[8], first, w[4])?;
-                Some(Decoded::Buffer { addr, size })
+                let typed = buffer_typed_format(w[0], w[5], w[8], true);
+                Some(Decoded::Buffer { addr, size, typed })
             } else {
                 let first = u64::from(w[4]) | u64::from(w[5]) << 32;
                 let (addr, size) = buffer_view(base, w[0], w[7], w[8], first, w[6])?;
-                Some(Decoded::Buffer { addr, size })
+                let typed = buffer_typed_format(w[0], w[7], w[8], false);
+                Some(Decoded::Buffer { addr, size, typed })
             }
         }
         // A texture the title placed in its own memory: named by address and description.
@@ -198,14 +321,17 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
             Res::Buffer(addr, size) => Some(Decoded::Buffer {
                 addr,
                 size: size.min(u64::from(u32::MAX)) as u32,
+                typed: None,
             }),
-            Res::Texture(_) if matches!(view, View::Shader(..)) => Some(Decoded::Image {
+            // A texture view with no description (D3D12's null description: for a UAV, mip 0 of
+            // every slice in the texture's format): the texture itself, whose level 0 a shader
+            // writes. Dropped before, the entry kept the view it held.
+            Res::Texture(_) => Some(Decoded::Image {
                 resource: *r,
                 mips: None,
                 slices: None,
                 format: None,
             }),
-            Res::Texture(_) => None,
         },
         View::Shader(r, Some(d)) if matches!(d[1], TEXTURE_2D | TEXTURE_2D_ARRAY) => {
             texture_view(*r, false, d)
@@ -224,6 +350,13 @@ pub(super) fn decode<T>(view: &View, resources: &HashMap<usize, Res<T>>) -> Opti
         // console use `CreateSamplerX`.
         View::Sampler(_) | View::Placed(..) => None,
     }
+}
+
+/// A comparison sampler's test from the console's (D3D12's) comparison function: less (2) to
+/// greater-or-equal (7) compare; never, always and none are plain samplers (`sampler.rs`).
+fn compare(code: u32) -> Option<Compare> {
+    use Compare::*;
+    [Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual].get(code.checked_sub(2)? as usize).copied()
 }
 
 fn sampler(f: &crate::sampler::Fields) -> Decoded {
@@ -252,6 +385,10 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
         4 if border_color.is_some() => Address::Border,
         _ => Address::Clamp,
     };
+    // As the D3D12 host (`sampler.rs`): NaN bounds are 0 and the minimum; without a mip filter
+    // the console samples level `min_lod` alone.
+    let lod_min = if f.min_lod.is_nan() { 0.0 } else { f.min_lod.max(0.0) };
+    let lod_max = if f.mip == 0 || f.max_lod.is_nan() { lod_min } else { f.max_lod.max(lod_min) };
     Decoded::Sampler {
         desc: SamplerDesc {
             min: linear(f.min),
@@ -268,6 +405,9 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
             } else {
                 1
             },
+            compare: compare(f.compare),
+            lod_min,
+            lod_max,
         },
         lod_bias: if f.bias.is_nan() {
             0.0
@@ -279,6 +419,107 @@ fn sampler(f: &crate::sampler::Fields) -> Decoded {
 
 #[cfg(test)]
 mod tests {
+    /// A console sampler's comparison function and LOD bounds reach the host sampler: less (2)
+    /// compares, never (1) and always (8) do not; without a mip filter the maximum is the minimum.
+    #[test]
+    fn console_samplers_keep_their_comparison_and_lod_bounds() {
+        use super::{Compare, Decoded, sampler};
+        let mut words = [0u32; 27];
+        (words[3], words[9], words[10], words[16]) = (2, 1.0f32.to_bits(), 4.0f32.to_bits(), 2);
+        let desc = |w: &[u32; 27]| match sampler(&crate::sampler::console_fields(w)) {
+            Decoded::Sampler { desc, .. } => desc,
+            _ => unreachable!(),
+        };
+        let d = desc(&words);
+        assert_eq!((d.compare, d.lod_min, d.lod_max), (Some(Compare::Less), 1.0, 4.0));
+        for plain in [1, 8] {
+            words[16] = plain;
+            assert_eq!(desc(&words).compare, None);
+        }
+        words[3] = 0;
+        assert_eq!((desc(&words).lod_min, desc(&words).lod_max), (1.0, 1.0));
+        words[9] = f32::NAN.to_bits();
+        assert_eq!(desc(&words).lod_min, 0.0);
+    }
+
+    /// The view-stride table's dwords: a structured view's stride, 4 for raw and constant
+    /// views, a typed view's element size with its integer kind, and 0 for what is no buffer view
+    /// (a texture view, a view of an object the host has no buffer for).
+    #[test]
+    fn stride_words_of_buffer_views() {
+        use super::{BUFFER, FLAG_RAW, Res, TEXTURE_2D, stride_word};
+        use crate::descriptor::View;
+        use victory_shader::emit::{VIEW_F16, VIEW_INTEGER, VIEW_SIGNED};
+        let resources: std::collections::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x1000, 0x1000)), (9, Res::Texture(()))].into();
+        let word = |view: View| stride_word(&view, &resources);
+        let srv = |format: u32, dimension: u32, stride: u32, flags: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[6], d[7], d[8]) = (format, dimension, 16, stride, flags);
+            d
+        };
+        let uav = |format: u32, stride: u32, flags: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[4], d[5], d[8]) = (format, BUFFER, 16, stride, flags);
+            d
+        };
+        assert_eq!(word(View::Constant(0x1000, 256)), 4);
+        assert_eq!(word(View::Shader(7, Some(srv(0, BUFFER, 48, 0)))), 48);
+        assert_eq!(word(View::Shader(7, Some(srv(39, BUFFER, 0, FLAG_RAW)))), 4);
+        assert_eq!(word(View::Shader(7, None)), 4);
+        assert_eq!(word(View::Unordered(7, 0, Some(uav(42, 0, 0)))), 4 | VIEW_INTEGER, "R32_UINT");
+        assert_eq!(word(View::Unordered(7, 0, Some(uav(59, 0, 0)))), 2 | VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
+        assert_eq!(word(View::Unordered(7, 0, Some(uav(2, 0, 0)))), 16, "R32G32B32A32_FLOAT");
+        // Not buffer views: a texture view, a whole texture, a buffer view of an object the host
+        // does not know.
+        assert_eq!(word(View::Shader(7, Some(srv(28, TEXTURE_2D, 0, 0)))), 0);
+        assert_eq!(word(View::Shader(9, None)), 0);
+        assert_eq!(word(View::Shader(8, Some(srv(0, BUFFER, 48, 0)))), 0);
+        // 16-bit float views, texture or typed buffer, carry `VIEW_F16` (their stores round in the
+        // shader); no other format does.
+        let tex_uav = |format: u32| {
+            let mut d = [0u32; 10];
+            (d[0], d[1]) = (format, TEXTURE_2D);
+            word(View::Unordered(9, 0, Some(d)))
+        };
+        for (format, expected) in [(10, VIEW_F16), (34, VIEW_F16), (54, VIEW_F16), (2, 0), (11, 0), (24, 0), (26, 0), (28, 0), (41, 0), (42, 0), (35, 0), (56, 0), (61, 0)] {
+            assert_eq!(tex_uav(format), expected, "texture view of DXGI {format}");
+        }
+        assert_eq!(word(View::Unordered(7, 0, Some(uav(10, 0, 0)))), 8 | VIEW_F16, "typed buffer R16G16B16A16_FLOAT");
+        assert_eq!(word(View::Unordered(7, 0, Some(uav(24, 0, 0)))), 4, "typed buffer R10G10B10A2_UNORM");
+        let mut resource = [0u32; 14];
+        resource[0] = BUFFER;
+        let mut placed = [0u32; 16];
+        placed[..10].copy_from_slice(&uav(0, 12, 0));
+        assert_eq!(word(View::Placed(true, resource, placed)), 12);
+        resource[0] = 3;
+        assert_eq!(word(View::Placed(true, resource, placed)), 0);
+    }
+
+    /// The view-address table's dwords: a buffer view's title address (high dword bits 0-15),
+    /// a placed texture view's size fields, zeros for a view of an object the host does not know
+    /// (its description is not read) and for samplers.
+    #[test]
+    fn address_words_of_buffer_and_texture_views() {
+        use super::{BUFFER, FLAG_RAW, Res, TEXTURE_2D, address_words};
+        use crate::descriptor::View;
+        let resources: std::collections::HashMap<usize, Res<()>> = [(7, Res::Buffer(0x12_3456_7000, 0x1000))].into();
+        let words = |view: View| address_words(&view, &resources);
+        let mut raw = [0u32; 10];
+        (raw[1], raw[4], raw[6], raw[8]) = (BUFFER, 4, 16, FLAG_RAW);
+        // First element 4 of a raw view: 16 bytes in.
+        assert_eq!(words(View::Shader(7, Some(raw))), [0x3456_7010, 0x12, 0, 0]);
+        assert_eq!(words(View::Constant(0xAB_0000_1000, 256)), [0x1000, 0xAB, 0, 0]);
+        assert_eq!(words(View::Shader(8, None)), [0; 4], "an object the host does not know");
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7], resource[9]) = (3, 256, 128, 1 | 9 << 16, 1);
+        let mut placed = [0u32; 16];
+        (placed[0], placed[1], placed[4], placed[5]) = (28, TEXTURE_2D, 0, u32::MAX);
+        let w = 255u32;
+        let expected = [0, (w & 3) << 30, (w >> 2) | 127 << 14, 0xFAC | 8 << 16 | 9 << 28];
+        assert_eq!(words(View::Placed(false, resource, placed)), expected, "256x128, nine levels, 2D");
+        assert_eq!(words(View::ConsoleSampler([0; 27])), [0; 4]);
+    }
+
     #[test]
     fn host_formats_have_the_title_formats_element_size() {
         for dxgi in [2, 3, 10, 11, 13, 16, 17, 24, 26, 28, 30, 34, 35, 36, 41, 42, 49, 50, 51, 53, 54, 55, 56, 57, 61, 62, 65, 67, 71, 72, 77, 78, 86, 91, 98, 99, 115] {
@@ -363,10 +604,14 @@ mod tests {
         );
         assert_eq!(
             decode(&View::Shader(8, None), &resources),
-            Some(Decoded::Buffer { addr: 0x1000, size: 256 })
+            Some(Decoded::Buffer { addr: 0x1000, size: 256, typed: None })
         );
         assert_eq!(decode(&View::Shader(9, None), &resources), None);
-        assert_eq!(decode(&View::Unordered(7, 0, None), &resources), None);
+        // A texture UAV with no description is the texture too (mip 0 is its level 0).
+        assert_eq!(
+            decode(&View::Unordered(7, 0, None), &resources),
+            Some(Decoded::Image { resource: 7, mips: None, slices: None, format: None })
+        );
     }
 
     #[test]
@@ -383,7 +628,7 @@ mod tests {
             depth_or_layers: 2,
             ..TextureDesc::d2(Format::R8Unorm, 4, 4)
         }).unwrap();
-        let key_a = std::rc::Rc::as_ptr(&a) as usize;
+        let key_a = std::sync::Arc::as_ptr(&a) as usize;
         host.register_texture(key_a, &a);
 
         let mut srv = [0u32; 10];
@@ -403,7 +648,7 @@ mod tests {
                 render_target: format.is_depth(),
                 ..TextureDesc::d2(format, 8, 8)
             }).unwrap();
-            let key_b = std::rc::Rc::as_ptr(&b) as usize;
+            let key_b = std::sync::Arc::as_ptr(&b) as usize;
             host.register_texture(key_b, &b);
             crate::descriptor::create_srv(std::ptr::null_mut(), key_b as _, std::ptr::null(), handle);
             assert!(host.mirror(handle).unwrap());
@@ -461,7 +706,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0010,
-                size: 64
+                size: 64,
+                typed: None,
             })
         );
         // A structured UAV: 5 elements of 12 bytes.
@@ -473,10 +719,21 @@ mod tests {
             decode(&View::Unordered(7, 0, Some(uav)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 60
+                size: 60,
+                typed: None,
             })
         );
-        // A typed R32_FLOAT view: the format gives the element size.
+        // A 16-byte structured UAV also carries an Rgba32Float texture_buffer format.
+        uav[5] = 16;
+        assert_eq!(
+            decode(&View::Unordered(7, 0, Some(uav)), &base),
+            Some(Decoded::Buffer {
+                addr: 0x1000_0000,
+                size: 80,
+                typed: Some((Format::Rgba32Float, true)),
+            })
+        );
+        // A typed R32_FLOAT view: the format gives the element size and texture_buffer format.
         srv[0] = 41;
         srv[4] = 0;
         srv[8] = 0;
@@ -484,7 +741,8 @@ mod tests {
             decode(&View::Shader(7, Some(srv)), &base),
             Some(Decoded::Buffer {
                 addr: 0x1000_0000,
-                size: 64
+                size: 64,
+                typed: Some((Format::R32Float, false)),
             })
         );
         assert_eq!(decode(&View::Shader(8, Some(srv)), &base), None);
@@ -492,7 +750,8 @@ mod tests {
             decode(&View::Constant(0x2000, 256), &base),
             Some(Decoded::Buffer {
                 addr: 0x2000,
-                size: 256
+                size: 256,
+                typed: None,
             })
         );
     }
@@ -560,5 +819,51 @@ mod tests {
             desc.address,
             [Address::Wrap, Address::Mirror, Address::Clamp]
         );
+    }
+
+    #[test]
+    fn typed_and_structured_buffer_views_carry_texture_buffer_formats() {
+        let resources = Resources::from([(8, Res::Buffer(0x1000, 4096))]);
+        let srv = |fmt, stride, flags| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[6], d[7], d[8]) = (fmt, BUFFER, 8, stride, flags);
+            decode(&View::Shader(8, Some(d)), &resources)
+        };
+        let uav = |fmt, stride, flags| {
+            let mut d = [0u32; 10];
+            (d[0], d[1], d[4], d[5], d[8]) = (fmt, BUFFER, 8, stride, flags);
+            decode(&View::Unordered(8, 0, Some(d)), &resources)
+        };
+        assert_eq!(
+            srv(0, 16, 0),
+            Some(Decoded::Buffer { addr: 0x1000, size: 128, typed: Some((Format::Rgba32Float, false)) })
+        );
+        assert_eq!(
+            uav(0, 8, 0),
+            Some(Decoded::Buffer { addr: 0x1000, size: 64, typed: Some((Format::Rg32Float, true)) })
+        );
+        assert_eq!(
+            uav(0, 12, 0),
+            Some(Decoded::Buffer { addr: 0x1000, size: 96, typed: None })
+        );
+        assert_eq!(
+            uav(41, 0, FLAG_RAW),
+            Some(Decoded::Buffer { addr: 0x1000, size: 32, typed: None })
+        );
+        // Typed-buffer-only DXGI formats decode on buffers without turning into texture formats.
+        assert_eq!(super::format(12), None);
+        assert_eq!(
+            uav(12, 0, 0),
+            Some(Decoded::Buffer { addr: 0x1000, size: 64, typed: Some((Format::Rgba16Uint, true)) })
+        );
+        assert_eq!(
+            srv(4, 0, 0),
+            Some(Decoded::Buffer { addr: 0x1000, size: 128, typed: Some((Format::Rgba32Uint, false)) })
+        );
+        for dxgi in [12, 25, 31, 37, 58, 63] {
+            let (fmt, _) = super::buffer_typed_format(dxgi, 0, 0, false).expect("typed buffer format");
+            let (bytes, block) = crate::resource::element(dxgi).expect("title element");
+            assert_eq!(fmt.block(), (block as usize, bytes as usize), "DXGI {dxgi}");
+        }
     }
 }

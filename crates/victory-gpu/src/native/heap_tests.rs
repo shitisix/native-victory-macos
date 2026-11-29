@@ -8,7 +8,7 @@ use crate::native::list::{NativeHeap, NativeList};
 use crate::native::shaders;
 use crate::native::state::Graphics;
 use crate::native::title::{Pipe, Title};
-use std::rc::Rc;
+use std::sync::Arc;
 use victory_backend::resources::*;
 use victory_metal::metal::Metal;
 use victory_shader::emit::HostShader;
@@ -26,7 +26,7 @@ fn translate(stage: HwStage, words: &[u32]) -> HostShader {
 /// reads entry 1 sees green; one that read entry 0 (or nothing) would not. Entry 2 is left for a
 /// test's own view.
 struct Heap {
-    heap: Rc<NativeHeap<Metal>>,
+    heap: Arc<NativeHeap<Metal>>,
     _records: Vec<u32>,
 }
 
@@ -272,14 +272,14 @@ fn a_released_texture_leaves_the_heap() {
     t.host.release_resource(green);
     assert_eq!(t.host.cleared(), 1);
     assert!(!t.host.knows(green) && t.host.knows(red));
-    assert!(heap.heap.mirrored.borrow().contains_key(&1), "its old record is not mirrored again");
+    assert!(heap.heap.mirrored.contains_key(1), "its old record is not mirrored again");
     assert!(heap.heap.take_entries(green).is_empty() && heap.heap.take_entries(red) == [0]);
     // Released again, or a buffer: nothing to clear.
     t.host.release_resource(green);
     assert_eq!(t.host.cleared(), 1);
     // A texture at the released one's address: the entry is checked again, the other is not.
     t.host.register_texture(green, &t.host.texture(&TextureDesc::d2(Format::Rgba8Unorm, 1, 1)).unwrap());
-    assert!(!heap.heap.mirrored.borrow().contains_key(&1) && heap.heap.mirrored.borrow().contains_key(&0));
+    assert!(!heap.heap.mirrored.contains_key(1) && heap.heap.mirrored.contains_key(0));
 }
 
 /// A compute program of the title's shape: a raw UAV in the table at user data 4, and the
@@ -334,6 +334,71 @@ fn a_compute_shader_loads_a_texture_by_heap_index() {
     l.dispatch(1, 1, 1).unwrap();
     super::run(&t.host, &[&l]);
     assert_eq!(f.get(0x2_0000, 2), [0x3F80_0000, super::addr_tests::CANARY]);
+}
+
+/// A compute program that takes its output buffer from the resource heap itself (entry 2, by
+/// the heap's base in s6): no table names that entry. It stores the green channel of entry 1's
+/// texel (1.0) at bytes 0 and 8.
+const CS_HEAP_BUFFER: &[u32] = &[
+    0xBE80_0306, // s_mov_b32 s0, s6
+    0xBE81_0380, // s_mov_b32 s1, 0
+    0xF408_0300, 0xFA00_0040, // s_load_dwordx4 s[12:15], s[0:1], 0x40
+    0xF40C_0400, 0xFA00_0020, // s_load_dwordx8 s[16:23], s[0:1], 0x20
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0x7E02_0280, // v_mov_b32 v1, 0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF000_1F08, 0x0004_0200, // image_load v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+    0xBF8C_3F70, // s_waitcnt vmcnt(0)
+    0xE070_0000, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 0
+    0xE070_0008, 0x8003_0300, // buffer_store_dword v3, off, s[12:15], 8
+    0xBF81_0000, // s_endpgm
+];
+
+/// A compute program that takes a buffer view from the resource heap itself reads the heap's
+/// view-stride table (the translator's root SRV 255) before the entry: it runs, where its
+/// dispatch used to be dropped ("root parameter 255 was never set"). While the entry holds no
+/// buffer view the table holds 0 there and the program reads the host's null view (nothing is
+/// stored); once the title writes one, the mirrored write brings the table's dword up to date
+/// and the stores land.
+#[test]
+fn a_compute_shader_stores_through_a_buffer_view_it_takes_from_the_heap() {
+    let mut uav = [0u8; 32];
+    uav[0] = 0x41;
+    uav[4..6].copy_from_slice(&[3, 3]);
+    uav[16] = 1;
+    uav[20..23].copy_from_slice(&[4, 4, 0]);
+    let c = crate::pipeline::test_compute_container(CS_HEAP_BUFFER, &[uav], 7);
+    let cs = shaders::translate(&c).unwrap();
+    assert!(cs.heap && cs.root_srvs == [victory_shader::emit::VIEW_STRIDES]);
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let heap = Heap::new(&t);
+    let Pipe::Compute(pso) = t.compute_pipe(&cs, "heap buffer") else { panic!("{:?}", t.shaders) };
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+    let run = |t: &Title<Metal>| {
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap.heap), None);
+        l.set_compute_pipeline(&pso);
+        l.set_compute_root_table(0, &heap.heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        f.get(0x2_0000, 3)
+    };
+    let canary = super::addr_tests::CANARY;
+    // Entry 2 is empty: stride 0, so the null view.
+    assert_eq!(run(&t), [canary; 3]);
+    assert_eq!((t.host.unset_roots(), t.host.failed()), (0, 0), "the dispatch ran");
+    // Entry 2: a raw buffer UAV of 64 dwords at `VA_A` (pool offset 0x2_0000).
+    let mut resource = [0u32; 14];
+    resource[0] = 1;
+    let mut view = [0u32; 16];
+    (view[1], view[4], view[8]) = (1, 64, 1);
+    [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    let slot = heap._records.as_ptr() as u64 + 64;
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, slot);
+    assert!(t.host.mirror(slot).unwrap());
+    assert_eq!(run(&t), [0x3F80_0000, canary, 0x3F80_0000]);
+    assert_eq!((t.host.unset_roots(), t.host.unmapped(), t.host.failed()), (0, 0, 0));
 }
 
 /// A compute program asking a writable image for its size: a table at user data 4 holds the raw
@@ -418,5 +483,189 @@ fn a_size_query_of_a_writable_image_reads_its_size() {
     super::run(&t.host, &[&l]);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
     assert_eq!(f.get(0x2_0000, 3), [16, 8, 7], "width, height and height - 1 from the descriptor");
+    drop(records);
+}
+
+/// `buffer_store_format_xyzw` and `buffer_load_format_xyzw` with `idxen` through a 16-byte
+/// structured writable buffer view, an `R32G32B32A32_UINT` typed writable buffer view, an
+/// `R32G32B32A32_FLOAT` view, and an `R8G8B8A8_UNORM` view write and read back through the same
+/// heap entry that `buffer_store_dwordx4` writes (`#255`).
+#[test]
+fn formatted_buffer_stores_and_loads_through_structured_and_typed_uavs() {
+    // Table at s4: entry 0 (dwords 0..4) is the tested UAV, entry 1 (dwords 4..8) is a raw output UAV.
+    // Lane 0 stores `[v1..v4]` to element 1 of entry 0 with `buffer_store_format_xyzw ... idxen`,
+    // loads element 1 back with `buffer_load_format_xyzw ... idxen` into `v[6:9]`, and writes
+    // `[v6..v9, s14 (num_records)]` to entry 1 via `buffer_store_dwordx4` + `buffer_store_dword`.
+    const CS_FMT_STORE: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E00_0281, // v_mov_b32 v0, 1 (element index 1)
+        0xE038_0800, 0x8004_0100, // buffer_load_dwordx4 v[1:4], off, s[16:19], 0 offset:2048
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE01C_2000, 0x8003_0100, // buffer_store_format_xyzw v[1:4], v0, s[12:15], 0 idxen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE00C_2000, 0x8003_0600, // buffer_load_format_xyzw v[6:9], v0, s[12:15], 0 idxen
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_0000, 0x8004_0600, // buffer_store_dwordx4 v[6:9], off, s[16:19], 0
+        0x7E14_020E, // v_mov_b32 v10, s14 (getDimensions)
+        0xE070_0010, 0x8004_0A00, // buffer_store_dword v10, off, s[16:19], 0 offset:16
+        0xBF81_0000, // s_endpgm
+    ];
+    // Raw `buffer_store_dwordx4` through the same entry 0 descriptor (`gpuVA` in word[0]).
+    const CS_RAW_STORE: &[u32] = &[
+        0xBE8A_0304, // s_mov_b32 s10, s4
+        0xBE8B_0380, // s_mov_b32 s11, 0
+        0xF408_0305, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[10:11], 0x0
+        0xF408_0405, 0xFA00_0020, // s_load_dwordx4 s[16:19], s[10:11], 0x20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE038_0800, 0x8004_0100, // buffer_load_dwordx4 v[1:4], off, s[16:19], 0 offset:2048
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xE078_0020, 0x8003_0100, // buffer_store_dwordx4 v[1:4], off, s[12:15], 0 offset:32
+        0xBF81_0000, // s_endpgm
+    ];
+
+    let mut uav0 = [0u8; 32];
+    uav0[0] = 0x41;
+    uav0[4..6].copy_from_slice(&[3, 3]);
+    uav0[16] = 1;
+    uav0[20..23].copy_from_slice(&[4, 4, 0]);
+    let mut uav1 = uav0;
+    uav1[8] = 8; // +8 dwords = +32 bytes (entry 1)
+    let c_fmt = crate::pipeline::test_compute_container(CS_FMT_STORE, &[uav0, uav1], 7);
+    let cs_fmt = shaders::translate(&c_fmt).unwrap();
+    let c_raw = crate::pipeline::test_compute_container(CS_RAW_STORE, &[uav0, uav1], 7);
+    let cs_raw = shaders::translate(&c_raw).unwrap();
+    let Some(mut t) = title() else { return };
+    let f = super::addr_tests::Fixture::new(&t);
+    let records = vec![0u32; 8 * 2];
+    let start = records.as_ptr() as u64;
+    let heap = t.host.heap(HeapKind::Resource, start, 2).unwrap();
+    let mut resource = [0u32; 14];
+    resource[0] = 1; // BUFFER
+
+    // Entry 1: raw output/input UAV of 1024 dwords (4096 B) at `VA_A + 0x1000`.
+    let mut raw_out = [0u32; 16];
+    (raw_out[1], raw_out[4], raw_out[8]) = (1, 1024, 1);
+    [raw_out[10], raw_out[11]] = super::addr_tests::halves(super::addr_tests::VA_A + 0x1000);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &raw_out, start + 32);
+    assert!(t.host.mirror(start + 32).unwrap());
+
+    let Pipe::Compute(pso_fmt) = t.compute_pipe(&cs_fmt, "fmt store") else {
+        panic!("{:?}", t.shaders)
+    };
+    let Pipe::Compute(pso_raw) = t.compute_pipe(&cs_raw, "raw store") else {
+        panic!("{:?}", t.shaders)
+    };
+
+    let bits = [0x0000_0001u32, 0xDEAD_BEEF, 0x7F80_0001, 0x3F80_0000];
+    for (label, fmt, stride) in [
+        ("structured 16B", 0u32, 16u32),
+        ("R32G32B32A32_UINT", 3, 0),
+        ("R32G32B32A32_FLOAT", 2, 0),
+    ] {
+        f.put(0x2_0000, &[0u32; 16]);
+        f.put(0x2_1000, &[0u32; 8]);
+        f.put(0x2_1800, &bits);
+        let mut view = [0u32; 16];
+        (view[0], view[1], view[4], view[5]) = (fmt, 1, 8, stride);
+        [view[10], view[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+        crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view, start);
+        assert!(t.host.mirror(start).unwrap());
+
+        let mut l = NativeList::default();
+        l.set_heaps(Some(&heap), None);
+        l.set_compute_pipeline(&pso_fmt);
+        l.set_compute_root_table(0, &heap, 0);
+        l.dispatch(1, 1, 1).unwrap();
+        l.set_compute_pipeline(&pso_raw);
+        l.dispatch(1, 1, 1).unwrap();
+        super::run(&t.host, &[&l]);
+        assert_eq!(f.get(0x2_0000, 4), [0; 4], "{label}: element 0 untouched");
+        assert_eq!(f.get(0x2_0010, 4), bits, "{label}: element 1 written by buffer_store_format_xyzw");
+        assert_eq!(f.get(0x2_0020, 4), bits, "{label}: element 2 written by buffer_store_dwordx4");
+        assert_eq!(
+            f.get(0x2_1000, 5),
+            [bits[0], bits[1], bits[2], bits[3], 8],
+            "{label}: buffer_load_format_xyzw + getDimensions"
+        );
+    }
+
+    // Format-converting typed UAVs: `R8G8B8A8_UNORM` (28) and `R16G16B16A16_FLOAT` (10).
+    f.put(0x2_0000, &[0u32; 16]);
+    f.put(0x2_1000, &[0u32; 8]);
+    let unorm_in = [0.0f32, 1.0, 1.0, 0.0].map(f32::to_bits);
+    f.put(0x2_1800, &unorm_in);
+    let mut view_unorm = [0u32; 16];
+    (view_unorm[0], view_unorm[1], view_unorm[4]) = (28, 1, 8);
+    [view_unorm[10], view_unorm[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_unorm, start);
+    assert!(t.host.mirror(start).unwrap());
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso_fmt);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(f.get(0x2_0000, 2), [0, 0x00FF_FF00], "R8G8B8A8_UNORM packed texel 1");
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [unorm_in[0], unorm_in[1], unorm_in[2], unorm_in[3], 8],
+        "R8G8B8A8_UNORM readback + getDimensions"
+    );
+
+    f.put(0x2_0000, &[0u32; 16]);
+    f.put(0x2_1000, &[0u32; 8]);
+    let f16_in = [1.0f32, -2.0, 0.5, 4.0].map(f32::to_bits);
+    f.put(0x2_1800, &f16_in);
+    let mut view_f16 = [0u32; 16];
+    (view_f16[0], view_f16[1], view_f16[4]) = (10, 1, 8);
+    [view_f16[10], view_f16[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_f16, start);
+    assert!(t.host.mirror(start).unwrap());
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso_fmt);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(
+        f.get(0x2_0000, 4),
+        [0, 0, 0xC000_3C00, 0x4400_3800],
+        "R16G16B16A16_FLOAT packed texel 1"
+    );
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [f16_in[0], f16_in[1], f16_in[2], f16_in[3], 8],
+        "R16G16B16A16_FLOAT readback + getDimensions"
+    );
+
+    f.put(0x2_0000, &[0u32; 16]);
+    f.put(0x2_1000, &[0u32; 8]);
+    let u16_in = [0x0000_0012u32, 0x0000_3456, 0x0000_789A, 0x0000_BCDE];
+    f.put(0x2_1800, &u16_in);
+    let mut view_u16 = [0u32; 16];
+    (view_u16[0], view_u16[1], view_u16[4]) = (12, 1, 8);
+    [view_u16[10], view_u16[11]] = super::addr_tests::halves(super::addr_tests::VA_A);
+    crate::descriptor::create_placed_uav(std::ptr::null_mut(), &resource, &view_u16, start);
+    assert!(t.host.mirror(start).unwrap());
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso_fmt);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(1, 1, 1).unwrap();
+    super::run(&t.host, &[&l]);
+    assert_eq!(
+        f.get(0x2_0000, 4),
+        [0, 0, 0x3456_0012, 0xBCDE_789A],
+        "R16G16B16A16_UINT packed texel 1"
+    );
+    assert_eq!(
+        f.get(0x2_1000, 5),
+        [u16_in[0], u16_in[1], u16_in[2], u16_in[3], 8],
+        "R16G16B16A16_UINT readback + getDimensions"
+    );
     drop(records);
 }

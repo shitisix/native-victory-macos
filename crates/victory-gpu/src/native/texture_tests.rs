@@ -111,7 +111,9 @@ fn a_tiled_title_texture_is_detiled_into_the_host_texture() {
 }
 
 /// Held by the tests that count on a texture staying hot: the many submissions of
-/// `a_texture_blank_for_thousands_of_submissions_is_still_probed` cool every other test's textures.
+/// `a_texture_blank_for_thousands_of_submissions_is_still_probed` and
+/// `hot_textures_cool_by_submissions_even_when_probe_round_is_capped` cool every other test's
+/// textures.
 static AGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A texture uploaded blank and written whole later (a movie's planes) is uploaded again at the
@@ -296,6 +298,61 @@ fn a_hot_texture_is_probed_at_each_submission_among_hundreds() {
     });
 }
 
+/// Hundreds of hot textures cool after `HOT` submissions even when each submission's probe budget
+/// can visit only `MIN_SYNC_HOT` of them, while a texture written again inside the window stays hot.
+#[test]
+fn hot_textures_cool_by_submissions_even_when_probe_round_is_capped() {
+    let _aging = AGING.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 128;
+    const STRIDE: usize = 64 << 10;
+    let Some(pool) = pool(9132, N * STRIDE / page_size() + 1) else { return };
+    let keys: Vec<usize> = (0..N)
+        .map(|i| crate::resource::test_texture_at(pool.va(i * STRIDE), (64, 64), 1, 28, Swizzle::LINEAR.0, 0) as usize)
+        .collect();
+    let size = crate::resource::texture_info(keys[0] as _).unwrap().size;
+    let refreshed = keys[N - 1];
+    with_title(|t| {
+        // Textures earlier tests left at these addresses: this test's writes would heat them, and
+        // more than `MIN_SYNC_HOT` still hot stop the capped round before it reaches these.
+        t.release_textures_over(pool.va(0) as usize, N * STRIDE, &keys);
+        for &k in &keys {
+            assert!(t.realize(k));
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert!(keys.iter().all(|&k| t.uploads_of(k) == 1));
+        let first = vec![0x33u8; size];
+        for i in 0..N {
+            pool.write(i * STRIDE, &first);
+        }
+        t.sync_dirty_without_probe_deadline();
+        assert!(keys.iter().all(|&k| t.uploads_of(k) == 2 && t.hot_keys.contains(&k)));
+
+        let hot = crate::native::textures::HOT as usize;
+        for step in 0..hot {
+            if step == hot / 2 {
+                pool.write((N - 1) * STRIDE, &vec![0x77u8; size]);
+                t.sync_dirty_without_probe_deadline();
+                assert_eq!(t.uploads_of(refreshed), 3);
+                continue;
+            }
+            let jobs = t.sync_jobs_within(Some(std::time::Duration::ZERO));
+            t.sync(jobs);
+        }
+        // One more budget-capped submission sweeps every expired texture without spending probes.
+        let jobs = t.sync_jobs_within(Some(std::time::Duration::ZERO));
+        t.sync(jobs);
+
+        let still_hot = keys[..N - 1].iter().filter(|&&k| t.hot_keys.contains(&k)).count();
+        assert_eq!(still_hot, 0, "all unchanged textures cooled after HOT submissions");
+        assert!(t.hot_keys.contains(&refreshed), "texture written inside the window stays hot");
+
+        pool.write((N - 1) * STRIDE, &vec![0xCCu8; size]);
+        let jobs = t.sync_jobs_within(Some(std::time::Duration::ZERO));
+        t.sync(jobs);
+        assert_eq!(t.uploads_of(refreshed), 4, "still-hot texture is probed on the next submission");
+    });
+}
+
 /// A submission's textures are read and detiled on several threads: each host texture gets its
 /// own memory's texels, once.
 #[test]
@@ -399,10 +456,16 @@ fn a_texture_just_uploaded_is_not_read_again_until_it_changes() {
     let write = |bytes: &[u8]| with_title(|_| pool.write(0, bytes)).unwrap();
     with_title(|t| assert!(t.realize(key)));
     assert_eq!(submit().1, 1, "the blank first upload");
+    // No scanner round is under way while the texture is written and uploaded again: one that read
+    // half of the write would find the texture changed after the submission read all of it.
+    let scanner = crate::native::textures::hold_scanner();
     write(&vec![0xABu8; info.size]);
+    // The round the held scanner would have made, after the write.
+    crate::native::textures::scan_now();
     // Within a few submissions (other tests' blank textures share the probe's time budget), this
     // test's or another's.
     assert!((1..=4).any(|_| submit().1 == 2), "written, so uploaded again");
+    drop(scanner);
     for _ in 0..20 {
         // Time for a round of the scanner.
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -898,7 +961,7 @@ fn depth_textures_are_not_watched_or_uploaded_from_cpu_memory() {
 /// A described RTV binds and clears its selected subresource in the named format.
 #[test]
 fn a_render_target_view_selects_its_mip_and_slice() {
-    use std::rc::Rc;
+    use std::sync::Arc;
     use victory_backend::backend::ComputeBackend;
 
     let pool = pool(9138, 16).expect("Metal device and generated texture pool");
@@ -944,16 +1007,16 @@ fn a_render_target_view_selects_its_mip_and_slice() {
             assert_eq!(l.targets.color, [Format::Rgba8Unorm]);
             assert_eq!(format, Format::Rgba8Unorm);
             let [attached] = l.list.color_targets() else { panic!("one attachment was expected") };
-            assert!(Rc::ptr_eq(attached, &expected), "binding reuses the cached attachment");
-            assert!(Rc::ptr_eq(&base, &title.texture_of(key).unwrap()), "default keeps base attachment");
-            assert!(!Rc::ptr_eq(&base, attached));
+            assert!(Arc::ptr_eq(attached, &expected), "binding reuses the cached attachment");
+            assert!(Arc::ptr_eq(&base, &title.texture_of(key).unwrap()), "default keeps base attachment");
+            assert!(!Arc::ptr_eq(&base, attached));
             assert_eq!(base_format, if own_format == 29 { Format::Rgba8UnormSrgb } else { Format::Rgba8Unorm });
             if array_view {
                 for (other_mip, other_slice) in [(1 - mip, slice), (mip, 1 - slice)] {
                     let other_desc = [28, 5, other_mip, other_slice, 1, 0];
                     crate::descriptor::create_rtv(std::ptr::null(), rt, &other_desc, next_handle);
                     let (other, _) = title.target_of(crate::descriptor::rtv_record(next_handle).unwrap()).unwrap();
-                    assert!(!Rc::ptr_eq(attached, &other), "distinct subresources must keep distinct identities");
+                    assert!(!Arc::ptr_eq(attached, &other), "distinct subresources must keep distinct identities");
                 }
             }
         }).expect("native command list");
@@ -964,7 +1027,7 @@ fn a_render_target_view_selects_its_mip_and_slice() {
             let [super::super::list::Cmd::Clear { color: Some((cleared, _)), .. }] = l.list.cmds.as_slice() else {
                 panic!("one clear was expected");
             };
-            assert!(Rc::ptr_eq(&l.list.color_targets()[0], cleared), "draw binding and clear resolve the same view");
+            assert!(Arc::ptr_eq(&l.list.color_targets()[0], cleared), "draw binding and clear resolve the same view");
         }).expect("native command list");
         if layers == 2 {
             for invalid in [
@@ -993,6 +1056,9 @@ fn a_render_target_view_selects_its_mip_and_slice() {
         assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         assert_eq!(slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, 1), 0);
+        // Waited for as a title waits, without the host's lock: the submission may still be on
+        // its way to the GPU (`VICTORY_SUBMIT_THREAD`), and that needs the lock.
+        assert!(glue::fence_wait(fence, 1, std::time::Duration::from_secs(2)), "native clear did not finish");
         with_title(|title| {
             let fence = title.fence(fence as usize, 0).expect("native fence");
             assert!(title.host.backend.wait(&fence, 1, 2000), "native clear did not finish");
@@ -1011,9 +1077,10 @@ fn a_render_target_view_selects_its_mip_and_slice() {
     }
 }
 
-/// A rectangle-list draw (`D3D_PRIMITIVE_TOPOLOGY_RECTLIST`, 17) on a described (non-guessed)
-/// pipeline must draw the supplied vertices as `Topology::Triangles` instead of issuing
-/// 4-vertex instanced strips designed for `Options::rect_list`.
+/// A rectangle-list draw (`D3D_PRIMITIVE_TOPOLOGY_RECTLIST`, 17) of a pipeline the host did not
+/// make from the title's stages (installed by the test: no container to translate with
+/// `Options::rect_list`) draws its supplied vertices as `Topology::Triangles`. A described pipeline
+/// made from its stages draws whole rectangles (`described_rect_tests`).
 #[test]
 fn described_rectangle_list_draw_uses_supplied_triangles() {
     let Some(pool) = pool(9204, 4) else { return };
@@ -1260,6 +1327,8 @@ fn check_rectangular_color_clear(
         let value = case_index as u64 + 1;
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
         assert_eq!(slot::<extern "system" fn(This, This, u64) -> i32>(queue, 0x70)(queue, fence, value), 0);
+        // As above: waited for without the host's lock.
+        assert!(glue::fence_wait(fence, value, std::time::Duration::from_secs(2)), "native clear did not finish");
         with_title(|title| {
             let fence = title.fence(fence as usize, 0).expect("native fence");
             assert!(title.host.backend.wait(&fence, value, 2000), "native clear did not finish");
@@ -1384,5 +1453,469 @@ fn depth_stencil_rows_go_in_and_out_as_the_depth_plane() {
         let got: Vec<f32> = pool.read(65536 + 8192 + r * 256, 4);
         let at = (5 + r) * 16 + 3;
         assert_eq!(got, values[at..at + 4], "row {r}");
+    }
+}
+
+/// Held by the tests that set a texture-sync switch (`VICTORY_TEXTURE_*`) for a while.
+static SWITCHES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Uploads recorded for `key` since the start, across the textures made under it.
+fn churn_uploads(key: usize) -> u64 {
+    crate::native::texture_churn::with(|c| c.uploads_of(key))
+}
+
+/// Two descriptions placed at one address in turn (A, B, A, B, A) each release the other: before,
+/// every placement was a new texture and uploaded its memory again, unchanged (five uploads).
+/// Parked, a description placed again takes its texture back and its memory is read and found
+/// to be what the host texture holds: two uploads. `VICTORY_TEXTURE_PARK_PLACED=0` as before.
+#[test]
+fn a_placement_placed_again_is_not_uploaded_again() {
+    use crate::native::textures::PARK_PLACED;
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9141, 4 * (64 << 10) / page_size()) else { return };
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    for (park, at) in [(false, 0), (true, 128 << 10)] {
+        PARK_PLACED.set(Some(park));
+        pool.write(at, &(0..64 << 10).map(|i| (i % 251) as u8 + 1).collect::<Vec<u8>>());
+        let place = |size: u32| {
+            let res = crate::resource::test_texture_at(pool.va(at), (size.into(), size), 1, 28, Swizzle::SW_64KB_S.0, 0);
+            let words = crate::resource::texture_desc(res).unwrap();
+            let mut view = [0u32; 16];
+            (view[0], view[1], view[5]) = (28, 4, 1);
+            (view[10], view[11]) = (pool.va(at) as u32, (pool.va(at) >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null(), &words, &view, start);
+            let key = crate::native::textures::placed_key(pool.va(at), &words);
+            with_title(|t| {
+                assert!(t.host.knows(key));
+                t.sync_dirty();
+            });
+            key
+        };
+        let keys: Vec<usize> = [32, 16, 32, 16, 32].into_iter().map(place).collect();
+        let uploads = churn_uploads(keys[0]) + churn_uploads(keys[1]);
+        assert_eq!(uploads, if park { 2 } else { 5 }, "parked: {park}");
+        // What it holds after coming back is still its memory's.
+        let out = read_mip(keys[0], 0, 32, 32);
+        assert!(out.iter().any(|&b| b != 0), "parked: {park}");
+    }
+    PARK_PLACED.set(None);
+    with_title(|t| assert!(t.parked.len() <= 4096));
+}
+
+/// A texture a GPU copy wrote is never filled from its memory again (`Title::gpu_written`), so
+/// the scanner reading it whole round after round found changes nobody read. It stops watching
+/// it; `VICTORY_TEXTURE_SCAN_SKIP_KEPT=0` watches it as before. Either way a write into its memory
+/// uploads nothing.
+#[test]
+fn the_scanner_stops_watching_a_texture_a_gpu_copy_wrote() {
+    use crate::native::textures::{SCAN_SKIP_KEPT, scan_now, watching};
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9142, 2 * (64 << 10) / page_size()) else { return };
+    for (skip, at) in [(false, 0), (true, 64 << 10)] {
+        SCAN_SKIP_KEPT.set(Some(skip));
+        let res = crate::resource::test_texture_at(pool.va(at), (64, 64), 1, 28, Swizzle::LINEAR.0, 0);
+        let key = res as usize;
+        pool.write(at, &[7u8; 64 * 64 * 4]);
+        with_title(|t| {
+            assert!(t.realize(key));
+            t.sync_dirty();
+            assert_eq!(t.uploads_of(key), 1);
+            t.gpu_written(key);
+        });
+        assert_eq!(watching(key), !skip, "skip: {skip}");
+        pool.write(at, &[9u8; 64 * 64 * 4]);
+        scan_now();
+        with_title(|t| {
+            t.sync_dirty();
+            assert_eq!(t.uploads_of(key), 1, "the GPU's from now on");
+        });
+    }
+    SCAN_SKIP_KEPT.set(None);
+}
+
+/// A render target whose memory GPU work then writes through a buffer (a copy into memory it
+/// shares with the target): its scanned change was uploaded over what was drawn into it. With
+/// `VICTORY_TEXTURE_SKIP_GPU_WRITTEN=1` it is not; a later change GPU work did not write is.
+#[test]
+fn a_target_whose_memory_gpu_work_wrote_is_not_uploaded_over_with_the_switch() {
+    use crate::native::texture_churn::gpu_wrote;
+    use crate::native::textures::{FILL_LEGACY, SKIP_GPU_WRITTEN, scan_now};
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    // A render target is filled from title memory only by the legacy policy.
+    FILL_LEGACY.set(Some(true));
+    let Some(pool) = pool(9143, 2 * (64 << 10) / page_size()) else { return };
+    for (skip, at) in [(false, 0), (true, 64 << 10)] {
+        SKIP_GPU_WRITTEN.set(Some(skip));
+        let res = crate::resource::test_texture_at(pool.va(at), (64, 64), 1, 28, Swizzle::LINEAR.0, 1);
+        let key = res as usize;
+        let len = 64 * 64 * 4;
+        with_title(|t| assert!(t.realize(key)));
+        scan_now();
+        // A copy into its memory, as `NativeHost::execute` notes it.
+        gpu_wrote(pool.va(at), len as u64);
+        pool.write(at, &vec![0x5au8; len]);
+        scan_now();
+        with_title(|t| {
+            t.sync_dirty();
+            assert_eq!(t.uploads_of(key), if skip { 0 } else { 1 }, "skip: {skip}");
+        });
+        // Written by the title alone afterwards: uploaded. (Two rounds: the first skips what the
+        // submission just read.)
+        pool.write(at, &vec![0x33u8; len]);
+        scan_now();
+        scan_now();
+        with_title(|t| {
+            t.sync_dirty();
+            assert_eq!(t.uploads_of(key), if skip { 1 } else { 2 }, "skip: {skip}");
+        });
+    }
+    SKIP_GPU_WRITTEN.set(None);
+    FILL_LEGACY.set(None);
+}
+
+/// Runs `tex_fill` (texel (x, y) = (x, y, 64, 255) / 255) over the unordered-access texture of
+/// heap entry 0 at `handle`, and waits for it.
+fn fill_on_gpu(t: &mut Title<victory_metal::metal::Metal>, handle: u64, w: u32, queue: usize, fence: usize, value: u64) {
+    let dxil = include_bytes!("../../../victory-metal/tests/fixtures/tex_fill.dxil");
+    let heap = match t.host.heap_at(handle) {
+        Some((heap, _)) => heap,
+        None => t.host.heap(HeapKind::Resource, handle, 8).unwrap(),
+    };
+    let pso = t.host.compute_pipeline(dxil, [8, 8, 1]).unwrap();
+    let mut l = NativeList::default();
+    l.set_heaps(Some(&heap), None);
+    l.set_compute_pipeline(&pso);
+    l.set_compute_root_table(0, &heap, 0);
+    l.dispatch(w / 8, w / 8, 1).unwrap();
+    t.ensure_queue(queue).unwrap();
+    t.submit(queue, vec![(l, vec![])]);
+    t.signal_queue(queue, fence, 0, value);
+    let start = std::time::Instant::now();
+    while !t.try_wait(fence, 0, value) {
+        assert!(start.elapsed().as_secs() < 10, "the dispatch did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The title places a shader resource view of another 32-bit format (R9G9B9E5) over exactly the
+/// memory of a texture compute writes through an unordered-access view. Its own texture, filled
+/// from title memory, held what the GPU never wrote (zeros: no ambient light in the world); it is
+/// now a view of the written texture's host texture, whether placed before or after that texture
+/// was made. The written texture is not filled from title memory again when that memory changes
+/// under it; a texture the GPU does not write still is.
+#[test]
+fn a_placed_view_over_a_texture_compute_writes_shows_what_compute_wrote() {
+    use crate::native::textures::{ALIAS, FILL_LEGACY, KEEP_VIEW_WRITTEN};
+    // Skips without the Shader Converter.
+    if super::host().is_none() {
+        return;
+    }
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    const W: u32 = 64;
+    let mut t = Title::new(victory_metal::metal::Metal::new().unwrap(), Default::default());
+    let mem = Alias::new((4 * (64 << 10)).max(page_size())).unwrap();
+    let info = PoolInfo { id: 9151, base: mem.primary as usize, len: mem.len, memory_entry: None };
+    t.host.memory().pool_created(&info);
+    t.host.memory().mapped(mem.alias as usize, mem.len, &info, 0);
+    let pool = Pool { mem };
+    let linear: Vec<u8> = (0..W).flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 64, 255])).collect();
+    for (n, (on, placed_first)) in [(true, false), (true, true), (false, false)].into_iter().enumerate() {
+        ALIAS.set(Some(on));
+        KEEP_VIEW_WRITTEN.set(Some(on));
+        // Off: everything as before, title memory filling the unordered-access texture too.
+        FILL_LEGACY.set(Some(!on));
+        let at = n * (64 << 10);
+        // Flags 4: unordered access. DXGI 28: RGBA8 (the title's is R32_UINT: one 32-bit texel too).
+        let res = crate::resource::test_texture_at(pool.va(at), (u64::from(W), W), 1, 28, Swizzle::SW_4KB_S.0, 4);
+        let winfo = crate::resource::texture_info(res).unwrap();
+        let writer = res as usize;
+        pool.write(at, &vec![0u8; winfo.size]);
+        // The placed view's description: DXGI 67 (R9G9B9E5), no flags, the same memory and tiling.
+        let placed = crate::resource::test_texture_at(pool.va(at), (u64::from(W), W), 1, 67, Swizzle::SW_4KB_S.0, 0);
+        let words = crate::resource::texture_desc(placed).unwrap();
+        let rinfo = crate::resource::texture_info(placed).unwrap();
+        let reader = crate::native::textures::placed_key(pool.va(at), &words);
+        let place = |t: &mut Title<victory_metal::metal::Metal>| {
+            t.texture_placed(pool.va(at), reader, 9151);
+            t.texture_created(reader, rinfo.clone());
+            assert!(t.realize(reader));
+        };
+        if placed_first {
+            place(&mut t);
+            t.sync_dirty();
+        }
+        let slots = vec![0u32; 8 * 8];
+        let handle = slots.as_ptr() as u64;
+        let uav = [28u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        crate::descriptor::create_uav(std::ptr::null(), res, std::ptr::null(), &uav, handle);
+        t.texture_created(writer, winfo.clone());
+        assert!(t.realize(writer));
+        if !placed_first {
+            place(&mut t);
+        }
+        fill_on_gpu(&mut t, handle, W, 1 + n, 21 + n, 1);
+        let read = |t: &mut Title<victory_metal::metal::Metal>, key: usize| {
+            let tex = t.texture_of(key).expect("a host texture");
+            let mut out = vec![0u8; (W * W * 4) as usize];
+            t.host.backend.read_texture(&tex, 0, 0, &mut out, W as usize * 4, 0);
+            out
+        };
+        assert!(read(&mut t, writer) == linear, "case {n}: compute wrote the texture");
+        // Title memory changes under both (it still holds zeros: no copy-back here).
+        pool.write(at, &vec![0x5Au8; winfo.size]);
+        t.sync_textures();
+        t.sync_dirty();
+        let (w, r) = (read(&mut t, writer), read(&mut t, reader));
+        if on {
+            assert!(r == linear, "case {n}: the placed view does not show what compute wrote");
+            assert!(w == linear, "case {n}: title memory was uploaded over what compute wrote");
+            assert_eq!(t.uploads_of(reader), 0, "case {n}: a view is never filled from memory");
+        } else {
+            assert!(r.iter().all(|&b| b == 0x5A), "case {n}: as before, its own texture of title memory");
+            assert!(w.iter().all(|&b| b == 0x5A), "case {n}: as before, title memory uploaded over it");
+        }
+        t.host.drop_heap(handle);
+        t.host.forget_resource(reader);
+        t.texture_released(reader);
+        t.host.forget_resource(writer);
+        t.texture_released(writer);
+    }
+    // A texture the GPU does not write is still filled from title memory when the CPU writes it.
+    let at = 3 * (64 << 10);
+    let res = crate::resource::test_texture_at(pool.va(at), (u64::from(W), W), 1, 28, Swizzle::SW_4KB_S.0, 0);
+    let info = crate::resource::texture_info(res).unwrap();
+    let key = res as usize;
+    pool.write(at, &vec![1u8; info.size]);
+    t.texture_created(key, info.clone());
+    assert!(t.realize(key));
+    t.sync_dirty();
+    pool.write(at, &vec![2u8; info.size]);
+    t.sync_textures();
+    assert_eq!(t.uploads_of(key), 2, "a CPU write is uploaded");
+    // The scanner is shared by every title: nothing of this pool may stay watched.
+    t.texture_released(key);
+    ALIAS.set(None);
+    KEEP_VIEW_WRITTEN.set(None);
+    FILL_LEGACY.set(None);
+}
+
+/// The D3D12 host never fills a host texture with the render-target, depth or unordered-access
+/// flag from title memory (`texture.rs` `title_written`). A render target and an unordered-access
+/// texture whose memory the title writes (before they are made, and after) are not uploaded
+/// here either and hold what the host made them with (zeros), however they are reached; a
+/// texture without those flags still is. `VICTORY_TEXTURE_FILL_POLICY=legacy` as before: the
+/// unordered-access texture takes a first upload and both take the change.
+#[test]
+fn render_targets_and_unordered_access_textures_are_never_filled_from_memory() {
+    use crate::native::textures::{FILL_LEGACY, scan_now};
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pool) = pool(9144, 6 * (64 << 10) / page_size()) else { return };
+    let len = 64 * 64 * 4;
+    for (legacy, base) in [(false, 0), (true, 3 * (64 << 10))] {
+        FILL_LEGACY.set(Some(legacy));
+        // Flags 1: render target; 4: unordered access; 0: sampled only.
+        let keys: Vec<(usize, u32, usize)> = [1u32, 4, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, flags)| {
+                let at = base + i * (64 << 10);
+                pool.write(at, &vec![0x11u8; len]);
+                let res = crate::resource::test_texture_at(pool.va(at), (64, 64), 1, 28, Swizzle::LINEAR.0, flags);
+                (res as usize, flags, at)
+            })
+            .collect();
+        with_title(|t| {
+            for &(key, _, _) in &keys {
+                assert!(t.realize(key));
+            }
+            t.sync_dirty();
+        });
+        scan_now();
+        for &(_, _, at) in &keys {
+            pool.write(at, &vec![0x22u8; len]);
+        }
+        scan_now();
+        scan_now();
+        with_title(|t| {
+            t.sync_dirty();
+            t.sync_textures();
+        });
+        for &(key, flags, _) in &keys {
+            let uploads = with_title(|t| t.uploads_of(key)).unwrap();
+            let out = read_mip(key, 0, 64, 64);
+            match (flags, legacy) {
+                (0, _) => {
+                    assert_eq!(uploads, 2, "legacy {legacy}: a sampled texture takes its memory");
+                    assert!(out.iter().all(|&b| b == 0x22), "legacy {legacy}");
+                }
+                (_, false) => {
+                    assert_eq!(uploads, 0, "flags {flags}: never filled from title memory");
+                    assert!(out.iter().all(|&b| b == 0), "flags {flags}: starts as zeros");
+                }
+                (1, true) => assert_eq!(uploads, 1, "legacy: a target takes the change of its memory"),
+                (_, true) => assert_eq!(uploads, 2, "legacy: a UAV texture takes its first upload and the change"),
+            }
+        }
+        with_title(|t| {
+            for &(key, _, _) in &keys {
+                t.texture_released(key);
+            }
+        });
+    }
+    FILL_LEGACY.set(None);
+}
+
+/// Places the description `res` names at `at` as a view does (`glue::realize_view`): made the
+/// first time, named again after; its key.
+fn place_desc(t: &mut Title<victory_metal::metal::Metal>, res: This, at: u64, pool: usize) -> usize {
+    let words = crate::resource::texture_desc(res).unwrap();
+    let key = crate::native::textures::placed_key(at, &words);
+    if !t.host.knows(key) {
+        t.texture_placed(at, key, pool);
+        t.texture_created(key, crate::resource::texture_info(res).unwrap());
+        assert!(t.realize(key));
+    }
+    key
+}
+
+/// The title places an unordered-access texture, then another description at that address (a
+/// sampled R9G9B9E5 view of its memory), then the first again, as with a pair of history targets.
+/// The D3D12 host keeps a placed texture per address and description: the first keeps what the
+/// GPU wrote, and the second is a view of it. Before, the second released the first, was filled
+/// from title memory, and the first came back as a new, empty texture.
+/// `VICTORY_TEXTURE_PLACED_PER_ADDRESS=1` as before.
+#[test]
+fn a_gpu_written_placement_survives_another_description_at_its_address() {
+    use crate::native::textures::ONE_PER_ADDRESS;
+    let _switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    const W: u32 = 64;
+    let Some(pool) = pool(9145, 2 * (64 << 10) / page_size()) else { return };
+    let drawn: Vec<u8> = (0..W).flat_map(|y| (0..W).flat_map(move |x| [x as u8, y as u8, 64, 255])).collect();
+    for (one, at) in [(false, 0), (true, 64 << 10)] {
+        ONE_PER_ADDRESS.set(Some(one));
+        pool.write(at, &vec![0x5au8; (W * W * 4) as usize]);
+        let va = pool.va(at);
+        let writer = crate::resource::test_texture_at(va, (u64::from(W), W), 1, 28, Swizzle::SW_4KB_S.0, 4);
+        let reader = crate::resource::test_texture_at(va, (u64::from(W), W), 1, 67, Swizzle::SW_4KB_S.0, 0);
+        let (w, r) = with_title(|t| {
+            // Only their descriptions are used: the objects are not the title's textures here.
+            t.texture_released(writer as usize);
+            t.texture_released(reader as usize);
+            let w = place_desc(t, writer, va, 9145);
+            // What compute writes into it.
+            let tex = t.texture_of(w).unwrap();
+            t.host.backend.upload_texture(&tex, 0, 0, &drawn, W as usize * 4, drawn.len());
+            t.sync_dirty();
+            let r = place_desc(t, reader, va, 9145);
+            t.sync_dirty();
+            (w, r)
+        })
+        .unwrap();
+        let ro = read_mip(r, 0, W as usize, W as usize);
+        with_title(|t| {
+            assert_eq!(place_desc(t, writer, va, 9145), w);
+            t.sync_dirty();
+            assert_eq!(t.host.knows(r), !one, "one per address: {one}");
+        });
+        let wo = read_mip(w, 0, W as usize, W as usize);
+        if one {
+            // (Made again: what it holds then is a new texture's, not checked.)
+            let _ = &wo;
+            assert!(ro.iter().all(|&b| b == 0x5a), "as before: filled from title memory {:?}", &ro[..8]);
+        } else {
+            assert!(wo == drawn, "the placement kept what the GPU wrote");
+            assert!(ro == drawn, "the other description is a view of it");
+            assert_eq!(with_title(|t| t.uploads_of(r)).unwrap(), 0);
+        }
+        with_title(|t| {
+            for k in [w, r] {
+                t.host.release_resource(k);
+                t.texture_released(k);
+                t.placed.remove(&k);
+            }
+            t.placed_at.remove(&va);
+        });
+    }
+    ONE_PER_ADDRESS.set(None);
+}
+
+/// Compute writes a depth texture through unordered views of its depth plane (the lighting's
+/// material depth), which Metal shaders cannot write: the view shows a colour twin. A colour read
+/// made before the first unordered view stays on the depth texture; one made after reads the twin.
+/// The newer contents move where the use changes: into the twin before compute, into the depth
+/// texture before a render pass into it, once per change.
+#[test]
+fn an_unordered_view_of_a_depth_texture_writes_a_colour_twin() {
+    let Some(pool) = pool(9216, 8) else { return };
+    // DXGI 19 (D32_FLOAT_S8X24_UINT); flags 2 | 4: a depth target compute also writes.
+    let depth = crate::resource::test_texture_at(pool.va(0), (16, 16), 1, 19, Swizzle::LINEAR.0, 2 | 4);
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    // R32_FLOAT, 2D, mip 0.
+    let srv = [41u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+    let uav = [41u32, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+    crate::descriptor::create_srv(std::ptr::null(), depth, &srv, start + 64);
+    with_title(|t| {
+        let tex = t.texture_of(depth as usize).expect("the depth texture");
+        t.host.heap(HeapKind::Resource, start, 4).unwrap();
+        assert_eq!(t.host.mirror(start + 64), Ok(true));
+        assert!(t.host.twin_of(&tex).is_none(), "a colour read alone makes no twin");
+    });
+    crate::descriptor::create_uav(std::ptr::null(), depth, std::ptr::null(), &uav, start);
+    with_title(|t| {
+        let tex = t.texture_of(depth as usize).unwrap();
+        assert_eq!(t.host.mirror(start), Ok(true));
+        let twin = t.host.twin_of(&tex).expect("an unordered view of a depth texture makes a colour twin");
+        assert!(!std::sync::Arc::ptr_eq(&twin, &tex));
+        assert_eq!(t.host.twin_copies_for_test(false, &tex), Vec::<bool>::new(), "the depth texture is newer");
+        assert_eq!(t.host.twin_copies_for_test(true, &tex), [false], "into the twin before compute");
+        assert_eq!(t.host.twin_copies_for_test(true, &tex), Vec::<bool>::new(), "the twin is newer already");
+        assert_eq!(t.host.twin_copies_for_test(false, &tex), [true], "into the depth texture before it is drawn into");
+        assert_eq!(t.host.twin_copies_for_test(false, &tex), Vec::<bool>::new(), "the depth texture is newer now");
+    });
+    // A colour read written after the twin exists reads the twin.
+    crate::descriptor::create_srv(std::ptr::null(), depth, &srv, start + 32);
+    with_title(|t| assert_eq!(t.host.mirror(start + 32), Ok(true)));
+    glue::resource_released(depth);
+}
+
+/// The console's 16-bit depth with stencil (DXGI 118, the lighting's material depth), which the
+/// host keeps as 32-bit float depth with stencil, is written through `R16_UNORM` views of its
+/// depth plane: they get a 32-bit float twin. A 16-bit depth texture (the shadow maps: DXGI 53
+/// as a depth target) gets a 16-bit twin. What the twin holds goes into the depth plane and back
+/// unchanged, bit for bit.
+#[test]
+fn a_depth_twin_and_its_depth_plane_hold_the_same_texels() {
+    let Some(pool) = pool(9218, 16) else { return };
+    let heap = crate::descriptor::test_heap(false, 4);
+    let start = slot::<extern "system" fn(This) -> u64>(heap, 0x48)(heap);
+    with_title(|t| {
+        t.host.heap(HeapKind::Resource, start, 4).unwrap();
+    });
+    // (DXGI format, bytes a texel of the twin); R16_UNORM views (56), 2D, mip 0.
+    for (n, (format, texel)) in [(118u32, 4usize), (53, 2)].into_iter().enumerate() {
+        let depth = crate::resource::test_texture_at(pool.va(n * 65536), (16, 16), 1, format, Swizzle::LINEAR.0, 2 | 4);
+        crate::descriptor::create_uav(std::ptr::null(), depth, std::ptr::null(), &[56u32, 4, 0, 0, 0, 0, 0, 0, 0, 0], start + 32 * n as u64);
+        with_title(|t| {
+            let tex = t.texture_of(depth as usize).expect("the depth texture");
+            assert_eq!(t.host.mirror(start + 32 * n as u64), Ok(true), "{format}");
+            let twin = t.host.twin_of(&tex).expect("an R16_UNORM view of the depth plane makes the twin");
+            // The twin as compute leaves it, after it took the depth texture's contents.
+            assert_eq!(t.host.run_twin_copies_for_test(true, &tex), 1, "{format}: into the twin before compute");
+            let written: Vec<u8> = match texel {
+                4 => (0..256u32).flat_map(|i| (i as f32 / 65535.0).to_le_bytes()).collect(),
+                _ => (0..256u32).flat_map(|i| (i as u16 * 251).to_le_bytes()).collect(),
+            };
+            t.host.backend.upload_texture(&twin, 0, 0, &written, 16 * texel, written.len());
+            assert_eq!(t.host.run_twin_copies_for_test(false, &tex), 1, "{format}: into the depth plane before a draw");
+            // The twin is wiped, then takes the depth plane back before the next compute.
+            t.host.backend.upload_texture(&twin, 0, 0, &vec![0u8; written.len()], 16 * texel, written.len());
+            assert_eq!(t.host.run_twin_copies_for_test(true, &tex), 1, "{format}: into the twin again");
+            let mut out = vec![0u8; written.len()];
+            t.host.backend.read_texture(&twin, 0, 0, &mut out, 16 * texel, 0);
+            assert!(out == written, "{format}: the depth plane did not hold what the twin had");
+        });
+        glue::resource_released(depth);
     }
 }

@@ -147,6 +147,20 @@ pub(super) fn try_translate_wave(
     wave64: bool,
     options: victory_shader::emit::Options,
 ) -> Result<HostShader, victory_shader::ShaderError> {
+    try_translate_wave_with(words, sgprs, rsrc2, threads, wave64, options, false)
+}
+
+/// [`try_translate_wave`]; with `computed_buffers`, a buffer descriptor built around an address
+/// in title memory reads that memory, as the host's compute programs do with `zero_copy_memory`.
+pub(super) fn try_translate_wave_with(
+    words: &[u32],
+    sgprs: u32,
+    rsrc2: u32,
+    threads: u32,
+    wave64: bool,
+    options: victory_shader::emit::Options,
+    computed_buffers: bool,
+) -> Result<HostShader, victory_shader::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -169,7 +183,8 @@ pub(super) fn try_translate_wave(
     let mut p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     p.thread_counts = options.thread_counts;
     let st = structure::structure(&p).expect("structure");
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), computed_buffers)
+        .expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     // A container of no parts: `DXBC`, a digest, version 1.0, its size, no parts.
     let mut empty = b"DXBC".to_vec();
@@ -178,7 +193,9 @@ pub(super) fn try_translate_wave(
     empty.extend(32u32.to_le_bytes());
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty).expect("container");
-    emit_with(&c, &native, &p, &st, &io, &res, options)
+    let shader = emit_with(&c, &native, &p, &st, &io, &res, options)?;
+    super::oracle_hook::record(&shader, &native, options.wave64_as_wave32);
+    Ok(shader)
 }
 
 pub(super) fn title() -> Option<Title<Metal>> {
@@ -196,7 +213,7 @@ pub(super) fn title() -> Option<Title<Metal>> {
 
 /// Title addresses nothing in this process is mapped at.
 pub(super) const VA_A: u64 = 0x12_3450_0000;
-const VA_B: u64 = 0x7000_0000;
+pub(super) const VA_B: u64 = 0x7000_0000;
 const POOL: usize = 0x10_0000;
 pub(super) const CANARY: u32 = 0xEEEE_EEEE;
 
@@ -255,7 +272,12 @@ pub(super) fn dispatch(t: &mut Title<Metal>, shader: &HostShader, root: &[u32], 
         l.set_heaps(Some(&h), None);
     }
     l.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l]);
+    let table = t.host.memory();
+    let mut oracle = super::oracle_hook::before(&table, shader, root, [1, 1, 1], None);
+    if !super::oracle_hook::instead(&table, &mut oracle) {
+        super::run(&t.host, &[&l]);
+    }
+    super::oracle_hook::after(&table, oracle);
 }
 
 pub(super) fn halves(v: u64) -> [u32; 2] {
@@ -382,6 +404,57 @@ fn a_compare_with_dpp_reads_the_quad_neighbour_on_the_gpu() {
 }
 
 #[test]
+fn compares_with_16bit_dpp_and_row_bank_bounds_run_on_the_gpu() {
+    // Low half holds 1.0f16 + (lane << 4), strictly increasing over 0..64; high half holds junk.
+    const DPP_CMP_F16: &[u32] = &[
+        0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+        0x3404_0084, // v_lshlrev_b32_e32 v2, 4, v0
+        0x3804_04FF, 0xDEAD_3C00, // v_or_b32_e32 v2, 0xdead3c00, v2
+        0x7D98_04FA, 0xFF0C_4E02, // v_cmp_gt_f16 vcc, v2, v2 quad_perm:[2,3,0,1] bound_ctrl:1 fi:1
+        0xD501_0002, 0x01A9_0280, // v_cndmask_b32 v2, 0, 1, vcc
+        0xDC70_8000, 0x0000_0201, // global_store_dword v1, v2, s[0:1]
+        0xBF81_0000, // s_endpgm
+    ];
+    // Pre-sets VCC to all 1s, turns off lane 2 in EXEC, then runs `v_cmp_le_u32_dpp` with
+    // `row_shr:1 row_mask:0x5 bank_mask:0x3` (`bound_ctrl:0`, `fi:0`): disabled rows/banks,
+    // row-start lanes (`pos == 0`), inactive lane 2, and lane 3 (reading inactive lane 2) all
+    // write 0 to VCC rather than keeping 1.
+    const DPP_CMP_BOUNDS: &[u32] = &[
+        0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+        0x7D8A_0082, // v_cmp_ne_u32 vcc, 2, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0x7D8E_0100, // v_cmp_t_u32 vcc, v0, v0
+        0x7D86_00FA, 0x5301_1100, // v_cmp_le_u32 vcc, v0, v0 row_shr:1 row_mask:0x5 bank_mask:0x3
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0xD501_0002, 0x01A9_0280, // v_cndmask_b32 v2, 0, 1, vcc
+        0xDC70_8000, 0x0000_0201, // global_store_dword v1, v2, s[0:1]
+        0xBF81_0000, // s_endpgm
+    ];
+    let Some(mut t) = title() else { return };
+    let f = Fixture::new(&t);
+    let [lo, hi] = halves(VA_A);
+
+    let cs_f16 = shader(DPP_CMP_F16, 2);
+    dispatch(&mut t, &cs_f16, &[lo, hi], false);
+    let want_f16: Vec<u32> = (0..64).map(|i| u32::from(i % 4 < 2)).collect();
+    assert_eq!(f.get(0x2_0000, 64), want_f16);
+
+    let cs_bounds = shader(DPP_CMP_BOUNDS, 2);
+    dispatch(&mut t, &cs_bounds, &[lo, hi], false);
+    let want_bounds: Vec<u32> = (0..64)
+        .map(|i| {
+            let row_ok = (0x5 >> ((i >> 4) & 3)) & 1 != 0;
+            let bank_ok = (0x3 >> ((i >> 2) & 3)) & 1 != 0;
+            let in_row = i % 16 >= 1;
+            let active = i != 2 && i != 3;
+            u32::from(row_ok && bank_ok && in_row && active)
+        })
+        .collect();
+    assert_eq!(f.get(0x2_0000, 64), want_bounds);
+    assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
+}
+
+#[test]
 fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
     let vertex = [
         0x7D84_0081, // v_cmp_eq_u32 vcc, 1, v0
@@ -427,7 +500,7 @@ fn guessed_fragment_buffer_reads_the_pool_and_checks_record_bounds() {
         return;
     }
     let layout = crate::native::list::Binding::of(&ps).layout().unwrap();
-    Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false).unwrap();
+    Msc::open_default().convert_with(&ps.dxil, None, Some(&layout), false, 0).unwrap();
     let Ok(metal) = Metal::new() else {
         eprintln!("skipped the draw: no Metal device");
         return;
@@ -522,7 +595,7 @@ fn guessed_vertex_buffer_reads_the_pool() {
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
 }
 
-/// A vertex shader fetching its positions through a root SRV (Grand Theft Auto VI's vertex fetch)
+/// A vertex shader fetching its positions through a root SRV (the game's vertex fetch)
 /// reads them at the title's addresses across two title pages that are not next to each other in
 /// the pool: the first vertex at the end of one 64 KiB page, the others at the start of the next,
 /// which the title mapped elsewhere in the pool (pages mapped in descending pool order). A view of
@@ -620,7 +693,7 @@ fn the_table_follows_remaps_and_a_title_heap_serves_as_well() {
 /// table changes meanwhile: a dispatch waits for a fence while the title moves a view twelve times,
 /// with a dispatch (and so a new table) each time. The host freed a table eight rebuilds after it
 /// was replaced, so the waiting dispatch read freed memory, or a later table's words in it, and
-/// wrote wherever those sent it (Grand Theft Auto VI's first world frame: its BVH builder's empty
+/// wrote wherever those sent it (the game's first world frame: its BVH builder's empty
 /// nodes over streamed resources, with a compute queue held for seconds).
 #[test]
 fn a_page_table_lasts_until_the_gpu_ran_the_work_submitted_with_it() {
@@ -813,6 +886,7 @@ fn run_with_lds(t: &mut Title<Metal>, words: &[u32], wave64: bool, threads: u32)
     empty.extend(0u32.to_le_bytes());
     let c = Container::parse(&empty).expect("container");
     let cs = emit_with(&c, &native, &p, &st, &io, &res, shaders::options()).expect("emit");
+    super::oracle_hook::record(&cs, &native, false);
     let Pipe::Compute(pso) = t.compute_pipe(&cs, "lds") else {
         panic!("not made: {:?}", t.shaders)
     };
@@ -820,7 +894,12 @@ fn run_with_lds(t: &mut Title<Metal>, words: &[u32], wave64: bool, threads: u32)
     l.set_compute_pipeline(&pso);
     l.set_compute_root_constants(0, &halves(VA_A));
     l.dispatch(1, 1, 1).unwrap();
-    super::run(&t.host, &[&l]);
+    let table = t.host.memory();
+    let mut oracle = super::oracle_hook::before(&table, &cs, &halves(VA_A), [1, 1, 1], None);
+    if !super::oracle_hook::instead(&table, &mut oracle) {
+        super::run(&t.host, &[&l]);
+    }
+    super::oracle_hook::after(&table, oracle);
 }
 
 #[test]

@@ -26,7 +26,7 @@
 //! entry, 16 GiB of mappings is 2 MiB of words. A 64 KiB title page that is not wholly inside one
 //! mapping of one pool (mappings of 16 KiB granularity, or a pool boundary) is a null page.
 
-use std::rc::Rc;
+use std::sync::Arc;
 use victory_backend::backend::ComputeBackend;
 
 /// Bytes of a title page of the table (the console's allocation granularity).
@@ -129,13 +129,28 @@ pub fn pair_index(first: u32, n: u32) -> u32 {
     first + 2 * n
 }
 
+/// `VICTORY_TABLE_PAIR_MEMO` (default on; `0` looks every page's pair up): [`build`] looks a
+/// view pair up once per run of pages that share it. It searched the pairs (up to 255) at every
+/// 64 KiB page of every mapping, some 100,000 pages of world mappings, at each rebuild (each
+/// pool-table change before a draw that reads memory by address): up to 5 ms of
+/// `submit.prep.descriptors` a call, under `TITLE`. The table is the same either way.
+fn pair_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_PAIR_MEMO").is_none_or(|v| v != "0"))
+}
+
 /// The page table, in dwords: level 1, then the null block 0, then the blocks the mappings reach.
 pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
+    build_with(maps, pairs, first, pair_memo())
+}
+
+fn build_with(maps: &[Mapping], pairs: &mut Pairs, first: u32, memo: bool) -> Vec<u32> {
     let null = pair_index(first, 0);
     let mut words = vec![0u32; LEVEL_1];
     for _ in 0..BLOCK / 2 {
         words.extend([null, 0]);
     }
+    let mut last: Option<(PairKey, Option<u32>)> = None;
     for m in maps {
         let from = m.at.next_multiple_of(PAGE);
         let end = (m.at + m.len) & !(PAGE - 1);
@@ -154,7 +169,18 @@ pub fn build(maps: &[Mapping], pairs: &mut Pairs, first: u32) -> Vec<u32> {
                 len: m.pool_len,
                 chunk: pool_at / CHUNK,
             };
-            let Some(pair) = pairs.pair(key) else { continue };
+            // The pages of a mapping share a pair for 2 GiB at a time: the pair of the page before
+            // is the one `pair` would give again (it looks the key up first, and a full set stays
+            // full), without the search of every pair at every page (`VICTORY_TABLE_PAIR_MEMO`).
+            let pair = match last {
+                Some((k, p)) if k == key && memo => p,
+                _ => {
+                    let p = pairs.pair(key);
+                    last = Some((key, p));
+                    p
+                }
+            };
+            let Some(pair) = pair else { continue };
             let l1 = (page >> 28) as usize;
             if words[l1] == 0 {
                 words[l1] = (words.len() - LEVEL_1) as u32 / BLOCK as u32;
@@ -246,10 +272,15 @@ pub fn lookup(words: &[u32], va: u64) -> Option<(u32, u32)> {
 /// mapping changed, and the GPU may run work submitted with the old one much later: a queue held
 /// behind a wait).
 pub struct Pages<B: ComputeBackend> {
-    pub buf: Rc<B::Buffer>,
+    pub buf: Arc<B::Buffer>,
     ptr: *mut u8,
     len: usize,
 }
+
+// SAFETY: the pointer is the buffer's own contents, which `buf` keeps; writers write disjoint
+// dwords or are ordered by the host (`VICTORY_PARALLEL_LISTS`).
+unsafe impl<B: ComputeBackend> Send for Pages<B> where B::Buffer: Send + Sync {}
+unsafe impl<B: ComputeBackend> Sync for Pages<B> where B::Buffer: Send + Sync {}
 
 impl<B: ComputeBackend> Pages<B> {
     /// `bytes` rounded up to 16 KiB (a page on Apple silicon; a multiple of every page size here).
@@ -257,7 +288,7 @@ impl<B: ComputeBackend> Pages<B> {
         let len = bytes.max(1).next_multiple_of(1 << 14);
         let (buf, ptr) = backend.host_buffer(len)?;
         Ok(Pages {
-            buf: Rc::new(buf),
+            buf: Arc::new(buf),
             ptr,
             len,
         })
@@ -265,6 +296,14 @@ impl<B: ComputeBackend> Pages<B> {
 
     pub fn ptr(&self) -> *mut u8 {
         self.ptr
+    }
+
+    /// Writes `words` from dword `at` on. The GPU may be reading the buffer: a reader sees the old
+    /// or the new dwords.
+    pub fn write_at(&self, at: usize, words: &[u32]) {
+        assert!((at + words.len()) * 4 <= self.len);
+        // SAFETY: inside the buffer `buf` keeps.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), self.ptr.cast::<u32>().add(at), words.len()) };
     }
 
     /// Writes `words` from the start.
@@ -278,6 +317,59 @@ impl<B: ComputeBackend> Pages<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Looking a pair up once per run of pages that share it (`VICTORY_TABLE_PAIR_MEMO`) builds
+    /// the same table and the same pairs as looking it up at every page: across a chunk boundary,
+    /// pools that alternate, a page not wholly in its mapping, a released pair reused, and a full
+    /// set of pairs.
+    #[test]
+    fn a_table_built_with_a_pair_a_run_is_the_one_built_with_a_pair_a_page() {
+        let mut maps = vec![
+            // Pool 1, 2 chunks and a bit: three pairs.
+            map(0x10_0000_0000, 2 * CHUNK + 4 * PAGE, 1, 3 * CHUNK, 0),
+            // Pools 2 and 3 alternating page by page, then pool 2 again.
+            map(0x20_0000_0000, PAGE, 2, 16 * PAGE, 0),
+            map(0x20_0001_0000, PAGE, 3, 16 * PAGE, 0),
+            map(0x20_0002_0000, PAGE, 2, 16 * PAGE, PAGE),
+            // Starts inside a page and runs past its pool's end.
+            map(0x30_0000_8000, 4 * PAGE, 4, 2 * PAGE, 0),
+        ];
+        // Enough small pools to fill every pair.
+        for n in 0..PAIRS as u64 {
+            maps.push(map(0x40_0000_0000 + n * 2 * PAGE, 2 * PAGE, 100 + n as usize, 2 * PAGE, 0));
+        }
+        for released in [None, Some(3), Some(1)] {
+            let (mut a, mut b) = (Pairs::default(), Pairs::default());
+            // A table before the release, as the host's pairs outlive a build.
+            assert_eq!(build_with(&maps[..5], &mut a, FIRST, true), build_with(&maps[..5], &mut b, FIRST, false));
+            if let Some(pool) = released {
+                a.release(pool);
+                b.release(pool);
+            }
+            let (with, without) = (build_with(&maps, &mut a, FIRST, true), build_with(&maps, &mut b, FIRST, false));
+            assert!(with == without, "released {released:?}: the tables differ");
+            assert_eq!((a.keys, a.epoch), (b.keys, b.epoch), "released {released:?}");
+        }
+    }
+
+    /// What a build of the table costs with a pair looked up a run and a page, over 8 GiB of
+    /// mappings in 64 MiB pools with 120 pairs taken (`--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn cost_of_a_table_build() {
+        let maps: Vec<Mapping> = (0..128u64)
+            .map(|n| map(0x10_0000_0000 + n * (64 << 20), 64 << 20, 1 + n as usize, 64 << 20, 0))
+            .collect();
+        let mut pairs = Pairs::default();
+        build_with(&maps[..120], &mut pairs, FIRST, false);
+        for memo in [false, true] {
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                std::hint::black_box(build_with(&maps, &mut pairs, FIRST, memo));
+            }
+            println!("memo {memo}: {:.2} ms a build", t.elapsed().as_secs_f64() * 100.0);
+        }
+    }
 
     #[test]
     fn a_root_view_is_a_pair_and_an_offset_in_it() {
