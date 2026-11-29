@@ -17,7 +17,7 @@
   <text x="40" y="42" font-size="24" font-weight="700" fill="#111827">Native VIctory for macOS: how a frame gets from the console code to the Apple GPU</text>
 
   <!-- column headers -->
-  <text x="40" y="86" class="h">ON YOUR DISK (NEVER IN THE REPO)</text>
+  <text x="40" y="86" class="h">YOUR DISK ONLY</text>
   <text x="330" y="86" class="h">IN OUR PROCESS ON THE MAC</text>
   <text x="900" y="86" class="h">TOOLS</text>
 
@@ -69,7 +69,7 @@
   <text x="348" y="497" class="t">Shader translator (victory-shader)</text>
   <text x="348" y="520" class="s">GFX10 wave64 code → structured flow → two 32-lane host waves → DXIL</text>
   <path d="M725 438 V466" class="ln"/>
-  <text x="732" y="458" class="l">GFX10 shaders at pipeline creation</text>
+  <text x="732" y="458" class="l">GFX10 shaders</text>
 
   <!-- MSC -->
   <rect x="330" y="572" width="520" height="62" class="box" fill="#fce7f3" stroke="#db2777"/>
@@ -84,7 +84,6 @@
   <text x="348" y="714" class="s">command buffers, resources, presentation</text>
   <path d="M590 634 V662" class="ln"/>
   <path d="M852 410 C 900 410, 900 697, 854 697" class="ln"/>
-  <text x="866" y="560" class="l" transform="rotate(90 866 560)">draws, dispatches, copies</text>
 
   <!-- tools column -->
   <rect x="900" y="105" width="260" height="150" class="box" fill="#f0f9ff" stroke="#0284c7"/>
@@ -109,16 +108,16 @@
 
   <path d="M898 180 C 870 180, 870 505, 852 505" class="dl"/>
 
-  <rect x="740" y="115" width="97" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="788" y="129" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE ARM64</text>
-  <rect x="600" y="199" width="304" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="752" y="213" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: a few functions unlifted (trap)</text>
-  <rect x="500" y="296" width="52" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="526" y="310" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
-  <rect x="600" y="296" width="52" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="626" y="310" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
-  <rect x="680" y="478" width="163" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="762" y="492" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: some refused</text>
-  <rect x="680" y="580" width="134" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="747" y="594" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: DXIL HOP</text>
-  <rect x="740" y="700" width="97" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="788" y="714" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE METAL</text>
-  <rect x="40" y="738" width="52" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="66" y="752" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
-  <rect x="330" y="738" width="60" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="360" y="752" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET</text>
-  <text x="108" y="752" class="s">Apple Silicon code and Metal, no Wine, no emulator layer</text>
-  <text x="404" y="752" class="s">a translation step or a gap that remains</text>
+  <rect x="740" y="115" width="108" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="794" y="129" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE ARM64</text>
+  <rect x="600" y="199" width="231" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="716" y="213" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: some code unlifted</text>
+  <rect x="500" y="296" width="59" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="530" y="310" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
+  <rect x="600" y="296" width="59" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="630" y="310" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
+  <rect x="650" y="478" width="182" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="741" y="492" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: some refused</text>
+  <rect x="650" y="580" width="149" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="725" y="594" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET: DXIL HOP</text>
+  <rect x="740" y="700" width="108" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="794" y="714" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE METAL</text>
+  <rect x="40" y="738" width="59" height="20" rx="10" fill="#dcfce7" stroke="#15803d"/><text x="70" y="752" text-anchor="middle" font-size="11" font-weight="700" fill="#15803d">NATIVE</text>
+  <rect x="520" y="738" width="67" height="20" rx="10" fill="#fef3c7" stroke="#b45309"/><text x="554" y="752" text-anchor="middle" font-size="11" font-weight="700" fill="#b45309">NOT YET</text>
+  <text x="112" y="752" class="s">Apple Silicon code and Metal, no Wine, no emulator layer</text>
+  <text x="600" y="752" class="s">a translation step or a gap that remains</text>
   <text x="40" y="778" class="l">Solid arrows: what runs every frame. Dashed: tools and caches. Nothing from the game is ever committed; captures and caches stay on your disk.</text>
 </svg>
