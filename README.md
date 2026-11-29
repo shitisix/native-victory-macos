@@ -1,7 +1,7 @@
 <h1 align="center">Native VIctory for macOS</h1>
 
 <p align="center">
-A <b>native</b> macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator for GTA VI.<br>
+A <b>native</b> macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator for the game.<br>
 No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own process, and its GPU work goes straight to Metal.
 </p>
 
@@ -81,7 +81,7 @@ The setup script checks Rosetta, the Xcode command line tools, rustup and the Me
 tools/macos/run-native.sh /path/to/your/game/folder
 ```
 
-Point it at the folder that holds `game_scarlett_master.exe`. A window opens; after a few seconds of black while it loads, you should see the boot movie and then the menus, and the full log is saved under `runs/`. The script also presses Enter for you every two seconds until 80 s to get past the start screen. Click the window and the keyboard drives the game's gamepad:
+Point it at the folder that holds `<game>.exe`. A window opens; after a few seconds of black while it loads, you should see the boot movie and then the menus, and the full log is saved under `runs/`. The script also presses Enter for you every two seconds until 80 s to get past the start screen. Click the window and the keyboard drives the game's gamepad:
 
 | Keys | Pad |
 | --- | --- |
@@ -93,6 +93,8 @@ Point it at the folder that holds `game_scarlett_master.exe`. A window opens; af
 | Tab | Menu (Start) |
 | Q, E | left, right shoulder |
 | Z, C | left, right trigger |
+
+The backquote key (`` ` ``, or the key left of 1 on ISO keyboards) is not the game's: it cycles the host's statistics overlay (frame rate, memory, CPU by thread, shaders) through off, a basic page and a detailed page. `VICTORY_STATS=1` (or `2`) shows it from the start, and `VICTORY_STATS_LOG=1` logs the same figures once a second ([`docs/native-host.md`](docs/native-host.md), "The host's statistics overlay").
 
 **Controllers.** An Xbox pad, a PS4 DualShock 4 or a PS5 DualSense connected to the Mac (USB, or Bluetooth through System Settings → Bluetooth; on a DualShock 4 hold Share and PS until the light bar flashes to pair) drives the gamepad while the window is in front. The keyboard still works alongside it. On a PlayStation pad Cross, Circle, Square and Triangle are A, B, X and Y, Options is Menu, and Share or a touchpad click is View. With several controllers connected, the one you used last wins. The run log names the controller it picked (`controller: drives the pad`); if it says none, check that macOS sees the controller in System Settings → Game Controllers.
 

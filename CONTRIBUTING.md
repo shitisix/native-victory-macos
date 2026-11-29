@@ -1,6 +1,6 @@
 # Contributing to Native VIctory for macOS
 
-Thanks for helping. The goal: GTA VI running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
+Thanks for helping. The goal: the game running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
 
 ## The one rule
 

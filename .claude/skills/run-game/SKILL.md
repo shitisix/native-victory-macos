@@ -1,11 +1,11 @@
 ---
 name: run-game
-description: Build and run GTA VI on the native macOS host (windowed or headless), script its gamepad with VICTORY_KEYS, and read the run log. Use when asked to run, launch or test the game, or to check how far a change gets.
+description: Build and run the game on the native macOS host (windowed or headless), script its gamepad with VICTORY_KEYS, and read the run log. Use when asked to run, launch or test the game, or to check how far a change gets.
 ---
 
 # Run the game natively
 
-Needs your own copy of the game (the folder with `game_scarlett_master.exe`). Never copy any game file into the repo.
+Needs your own copy of the game (the folder with `<game>.exe`). Never copy any game file into the repo.
 
 ## Build
 
@@ -23,7 +23,7 @@ nice cargo build --release -j6 --target x86_64-apple-darwin -p victory
 ```bash
 VICTORY_GUESS_GRAPHICS=1 VICTORY_KEYS="$(seq 4 2 80 | sed 's/$/:Enter/' | paste -sd, -)" \
   timeout 150 nice target/x86_64-apple-darwin/release/victory run --execute --headless \
-  --unimplemented zero <game folder>/game_scarlett_master.exe > run.log 2>&1
+  --unimplemented zero <game folder>/<game>.exe > run.log 2>&1
 ```
 
 When several agents share a machine, wrap the run in `/usr/bin/lockf -k <dir>/game.lock ...` so only one game runs at a time.
