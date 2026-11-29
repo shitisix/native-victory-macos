@@ -210,6 +210,11 @@ pub fn set_image(base: usize, len: usize) {
     IMAGE[1].store(base.saturating_add(len), Ordering::Release);
 }
 
+/// The title image set by [`set_image`], as (start, end); (0, 0) before.
+pub fn image() -> (usize, usize) {
+    (IMAGE[0].load(Ordering::Relaxed), IMAGE[1].load(Ordering::Acquire))
+}
+
 /// Whether anything is watched: the signal handler's one check when the watch is off.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)

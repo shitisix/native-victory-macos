@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Summarise a run log: fps, shader work, dropped work, audio, GPU errors, how it ended.
+# Summarise a run log: fps, shader work, dropped work, audio, GPU errors, how it ended; with
+# VICTORY_STATS_LOG=1 lines, their median fps and peak footprint.
 # Usage: run-summary.sh [runs/<date>/victory.log]   (default: newest log under runs/)
 #        run-summary.sh --self-test
 set -u
@@ -76,7 +77,7 @@ function tomsec(v,   n) {
     if (++ngpu <= 12) gl[ngpu] = sprintf("%-14s t=+%.1fs frame~%d", kind, lastt - t0, curframe)
   }
   if (ts != "") lastt = t
-  if (line !~ /title shader refused|frame targets|dstorage|BacktraceBreakpad/ &&
+  if (line !~ /title shader refused|frame targets|dstorage|BacktraceBreakpad| stats t=[0-9]/ &&
       line ~ /dropped|refused|not in a mapped pool|not mirrored|out of range|drops work|not implemented|not represent|without shaders|pool_corrupt|work held|no program/) {
     x = line
     if (ts != "") { sub(/^[^ ]+ +[A-Z]+ +/, "", x) }
@@ -97,6 +98,10 @@ function tomsec(v,   n) {
   if (line ~ /audio DSP stream activated/) ndstream++
   if (line ~ /[Ww]atchdog|[Kk]illed|[Tt]erminated|timed out|time limit/ && line !~ /BacktraceBreakpad|GPU Timeout|dstorage|command buffer failed/) {
     if (++nend <= 3) endl[nend] = substr(line, 1, 160)
+  }
+  if (line ~ / stats t=[0-9.]+ fps=/) { # VICTORY_STATS_LOG=1
+    if (match(line, / fps=[0-9.]+/)) sfps[++nst] = substr(line, RSTART + 5, RLENGTH - 5) + 0
+    if (match(line, / footprint_mib=[0-9]+/)) { v = substr(line, RSTART + 15, RLENGTH - 15) + 0; if (v > sfoot) sfoot = v }
   }
   if (line ~ /profile at [0-9.]+s:/) { np = 0; prof = line }
   else if (line ~ /[ ]profile .* calls [0-9]+ total/) { np++; pl[np] = line }
@@ -127,6 +132,12 @@ END {
   }
   if (n >= 2) printf "  overall frames %d..%d: %.1f fps\n", fr[1], fr[n], (fr[n] - fr[1]) / (ft[fr[n]] - ft[fr[1]] + 1e-9)
   print ""
+
+  if (nst) {
+    for (i = 2; i <= nst; i++) { v = sfps[i]; for (j = i - 1; j >= 1 && sfps[j] > v; j--) sfps[j + 1] = sfps[j]; sfps[j + 1] = v }
+    med = (nst % 2) ? sfps[(nst + 1) / 2] : (sfps[nst / 2] + sfps[nst / 2 + 1]) / 2
+    printf "-- stats lines (VICTORY_STATS_LOG): %d seconds, median %.1f fps, peak footprint %d MiB\n\n", nst, med, sfoot
+  }
 
   print "-- shader work"
   printf "  first binds: %d\n", nbind
@@ -210,6 +221,9 @@ metal: command buffer failed: NSError { code: 2, "Caused GPU Hang Error (0000000
 @ESC@[2m2026-01-01T00:00:04.500000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_hle::host_posix::wasapi: WASAPI: render client released frames in the last second frames=48000
 @ESC@[2m2026-01-01T00:00:04.000000Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::x: profile at 4.0s: 1 methods
 @ESC@[2m2026-01-01T00:00:04.000100Z@ESC@[0m  @ESC@[33mWARN@ESC@[0m victory_hle::x: profile k!f0x1 calls 3 total 9.0 ms max 4.00 ms
+@ESC@[2m2026-01-01T00:00:05.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::stats: stats t=5.0 fps=30.0 frame_ms=33.3 footprint_mib=9000 cpu_cores=4.10
+@ESC@[2m2026-01-01T00:00:06.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::stats: stats t=6.0 fps=10.0 frame_ms=100.0 dropped=3 shaders_refused=1 footprint_mib=9500 cpu_cores=4.10
+@ESC@[2m2026-01-01T00:00:07.000000Z@ESC@[0m  @ESC@[32mINFO@ESC@[0m victory_gpu::stats: stats t=7.0 fps=25.5 frame_ms=39.2 footprint_mib=9100 cpu_cores=4.10
 VIctory: unhandled exception 0xc0000005 at image+0x1234 [0]
 LOG
   out=$(summarise "$f")
@@ -222,12 +236,14 @@ LOG
   chk 'at frame~128..128 (first t=+3.1s)'
   chk 'output fell back to silence t=+3.5s frame~128 (AudioQueueStart failed with OSStatus N)'
   chk 'mixer seconds: 1, spatial stream activations: 1, DSP connects: 0, DSP streams: 0'
+  chk 'stats lines (VICTORY_STATS_LOG): 3 seconds, median 25.5 fps, peak footprint 9500 MiB'
+  printf '%s\n' "$out" | grep -q 'fps=N' && { echo "self-test FAIL: a stats line counted as dropped work"; ok=0; }
   [ "$ok" = 1 ] && echo "self-test ok" || { printf '%s\n' "$out"; exit 1; }
 }
 
 case "${1:-}" in
   --self-test) self_test; exit ;;
-  -h|--help) sed -n 2,4p "$0"; exit 0 ;;
+  -h|--help) sed -n 2,5p "$0"; exit 0 ;;
 esac
 log=${1:-}
 if [ -z "$log" ]; then

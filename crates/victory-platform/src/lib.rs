@@ -11,6 +11,13 @@
 
 #[cfg(any(windows, target_os = "macos"))]
 pub mod mem;
+pub mod cpu;
+pub mod fanout;
+pub mod frame;
+#[cfg(target_os = "macos")]
+pub mod process;
+pub mod profile;
+pub mod shared;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod sync;
 #[cfg(any(windows, target_os = "macos"))]
