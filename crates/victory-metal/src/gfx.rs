@@ -661,14 +661,16 @@ impl Metal {
     }
 
     fn new_command_buffer_plain(&self, queue: &Queue) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, String> {
-        if self.trace_fails {
+        let cb = if self.trace_fails {
             let d = MTLCommandBufferDescriptor::new();
             d.setErrorOptions(MTLCommandBufferErrorOption::EncoderExecutionStatus);
             queue.0.commandBufferWithDescriptor(&d)
         } else {
             queue.0.commandBuffer()
         }
-        .ok_or_else(|| "no command buffer".to_string())
+        .ok_or_else(|| "no command buffer".to_string())?;
+        crate::stats::track_command_buffer(&cb);
+        Ok(cb)
     }
 
     /// The command buffer for the next piece of a split submission (`VICTORY_PASSES_PER_BUFFER`).
@@ -1561,7 +1563,7 @@ impl Metal {
         unsafe impl Sync for Piece {}
         let ctx = Ctx { metal: self, queue, work, event: &event, ranges: &ranges };
         let slots: Vec<std::sync::OnceLock<Piece>> = (0..ranges.len()).map(|_| std::sync::OnceLock::new()).collect();
-        victory_platform::fanout::run(threads, ranges.len(), &|k| {
+        victory_platform::fanout::run(threads, ranges.len(), &|k| objc2::rc::autoreleasepool(|_| {
             let c = &ctx;
             let made = (|| {
                 let cb = c.metal.new_command_buffer(c.queue)?;
@@ -1591,7 +1593,7 @@ impl Metal {
                 Ok((cb, refused))
             })();
             let _ = slots[k].set(Piece(made));
-        });
+        }));
         let mut pieces = Vec::with_capacity(ranges.len());
         for s in slots {
             match s.into_inner() {
@@ -4338,6 +4340,31 @@ mod owed_tests {
     use super::*;
     use crate::backend::ComputeBackend;
     use crate::mem::{Region, page_size};
+
+    /// A command buffer is counted alive from its making until it deallocates (held, or kept by
+    /// an autorelease pool that never drains, it stays counted).
+    #[test]
+    fn live_command_buffers_are_counted_out_when_they_deallocate() {
+        let m = Metal::new().unwrap();
+        let q = m.create_queue().unwrap();
+        // Made in a pool and released: the pool still holds them (autoreleased by the queue)
+        // until it drains, which is how a thread without a pool leaks them.
+        let (made0, _) = crate::stats::command_buffers();
+        let (live_open, live_in_pool) = objc2::rc::autoreleasepool(|_| {
+            let held: Vec<_> = (0..40).map(|_| m.new_command_buffer(&q).unwrap()).collect();
+            let open = crate::stats::command_buffers().1;
+            drop(held);
+            (open, crate::stats::command_buffers().1)
+        });
+        let (made1, live_after) = crate::stats::command_buffers();
+        let made = made1 - made0;
+        // (Other tests make buffers too: the counts are checked with room, not exactly.)
+        // (A queue holds 64 uncommitted command buffers at most: more would wait for ever.)
+        assert!(made >= 40, "made {made}");
+        assert!(live_open >= 40, "live while held {live_open}");
+        assert!(live_in_pool >= 40, "the pool keeps them: {live_in_pool}");
+        assert!(live_in_pool - live_after >= 30, "pool open {live_in_pool}, drained {live_after}");
+    }
 
     /// A submission of more passes than a command buffer takes goes in several, in order: every
     /// pass runs and the fence is signalled once the last has.

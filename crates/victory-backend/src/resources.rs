@@ -765,6 +765,13 @@ pub enum AmbientRole {
     /// The title's own ambient light, an image-based paraboloid map (`image`: a float colour 2D
     /// texture); the estimate takes its hue from it.
     Cube,
+    /// The light of transparent surfaces and particles, a 3D volume before the eye
+    /// (`CS_SpatialFilterAlpha`; `image`: a float colour 3D texture), bounded as the air is
+    /// (`VICTORY_AMBIENT_ALPHA`).
+    Alpha,
+    /// The reflections' history (`CS_UpdateHistory`; `image`: R9G9B9E5 held as R32_UINT, 2D),
+    /// capped at a multiple of the light around (`VICTORY_REFLECT_MOST`).
+    Reflect,
 }
 
 /// The switches of an [`AmbientPass`].
@@ -781,6 +788,12 @@ pub struct AmbientSettings {
     /// Whether the estimate takes its hue from the title's ambient map ([`AmbientRole::Cube`])
     /// when there is one, keeping its own luminance (false: the frame's colour, as the forks).
     pub cube_hue: bool,
+    /// The most the light of transparent surfaces and particles is, as a multiple of the light
+    /// around ([`AmbientRole::Alpha`]; 0: as the title has it).
+    pub alpha: f32,
+    /// The most a reflection is, as a multiple of the light around ([`AmbientRole::Reflect`];
+    /// 0: as the title has it).
+    pub reflect: f32,
 }
 
 /// See [`Pass::Ambient`].

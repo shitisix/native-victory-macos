@@ -45,6 +45,65 @@ pub(crate) fn failed() {
     FAILED.fetch_add(1, Relaxed);
 }
 
+/// Live `MTLCommandBuffer` objects: made, and not yet deallocated. A command buffer made on a
+/// thread without an autorelease pool is never freed (Mandy-MacOS round 14: 36,999 live of
+/// 57,372), which the completion count cannot show: each carries a tiny associated object whose
+/// release, when the command buffer deallocates, counts it out.
+static CB_MADE: AtomicU64 = AtomicU64::new(0);
+static CB_LIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Command buffers made so far, and those still alive (not deallocated).
+pub fn command_buffers() -> (u64, u64) {
+    (CB_MADE.load(Relaxed), CB_LIVE.load(Relaxed))
+}
+
+struct Counted;
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        CB_LIVE.fetch_sub(1, Relaxed);
+    }
+}
+
+objc2::define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[name = "VictoryCommandBufferCount"]
+    #[ivars = Counted]
+    struct CommandBufferCount;
+);
+
+impl CommandBufferCount {
+    fn new() -> objc2::rc::Retained<Self> {
+        use objc2::AnyThread;
+        let this = Self::alloc().set_ivars(Counted);
+        // SAFETY: NSObject's plain init.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
+unsafe extern "C" {
+    fn objc_setAssociatedObject(object: *const std::ffi::c_void, key: *const std::ffi::c_void, value: *const std::ffi::c_void, policy: usize);
+}
+
+/// Counts `cb` as made and, once it deallocates, as freed. Every command buffer the host
+/// submits goes through here.
+pub(crate) fn track_command_buffer(cb: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>) {
+    static KEY: u8 = 0;
+    CB_MADE.fetch_add(1, Relaxed);
+    CB_LIVE.fetch_add(1, Relaxed);
+    let marker = CommandBufferCount::new();
+    // SAFETY: OBJC_ASSOCIATION_RETAIN (1) keeps the marker for the command buffer's life and
+    // releases it in its dealloc; the key is the address of a static.
+    unsafe {
+        objc_setAssociatedObject(
+            (cb as *const objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>).cast(),
+            (&raw const KEY).cast(),
+            objc2::rc::Retained::as_ptr(&marker).cast(),
+            1,
+        );
+    }
+}
+
 /// Command buffers the GPU failed so far.
 pub fn failures() -> u64 {
     FAILED.load(Relaxed)

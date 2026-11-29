@@ -2999,11 +2999,14 @@ impl<B: GraphicsBackend> NativeHost<B> {
         let slots: Vec<std::sync::OnceLock<Made<Result<Prep<B>, String>>>> = (0..cmds.len()).map(|_| std::sync::OnceLock::new()).collect();
         let chunks = cmds.len().div_ceil(PREP_CHUNK);
         victory_platform::fanout::run(workers, chunks, &|k| {
-            for i in k * PREP_CHUNK..((k + 1) * PREP_CHUNK).min(cmds.len()) {
-                if !no_target(cmds[i]) {
-                    let _ = slots[i].set(Made(self.prep(cmds[i])));
+            // Pool workers never drain an autorelease pool of their own.
+            victory_metal::metal::autoreleased(|| {
+                for i in k * PREP_CHUNK..((k + 1) * PREP_CHUNK).min(cmds.len()) {
+                    if !no_target(cmds[i]) {
+                        let _ = slots[i].set(Made(self.prep(cmds[i])));
+                    }
                 }
-            }
+            })
         });
         slots.into_iter().map(|s| s.into_inner().map(|m| m.0)).collect()
     }

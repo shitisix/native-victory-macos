@@ -113,7 +113,7 @@ fn near(a: [f32; 3], b: [f32; 3], tolerance: f32) -> bool {
 }
 
 fn settings(level: f32, constant: f32) -> Option<AmbientSettings> {
-    Some(AmbientSettings { level, constant, shade: [0.0, 0.6], air: 1.5, cube_hue: false })
+    Some(AmbientSettings { level, constant, shade: [0.0, 0.6], air: 1.5, cube_hue: false, alpha: 0.0, reflect: 0.0 })
 }
 
 /// beloooo's constant: every texel of the resolve's light holds it (no creases on a plane).
@@ -199,7 +199,7 @@ fn the_ambient_map_gives_the_estimate_its_hue() {
         h.backend.ambient_reset();
         let light = uav(Format::R32Uint, W, H);
         h.backend.upload_texture(&light, 0, 0, &[0u8; W * H * 4], W * 4, 0);
-        let settings = AmbientSettings { level: 1.0, constant: 0.0, shade: [0.0, 0.6], air: 0.0, cube_hue };
+        let settings = AmbientSettings { level: 1.0, constant: 0.0, shade: [0.0, 0.6], air: 0.0, cube_hue, alpha: 0.0, reflect: 0.0 };
         let passes = [
             AmbientPass { role: AmbientRole::Cube, image: &*cube, depth: None, settings },
             AmbientPass { role: AmbientRole::Radiance, image: &*radiance, depth: None, settings },

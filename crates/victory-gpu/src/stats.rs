@@ -321,6 +321,9 @@ pub struct Sample {
     /// Totals so far: command buffers the GPU failed, "work held" warnings.
     pub gpu_failures: u64,
     pub held_warnings: u64,
+    /// Totals so far: command buffers made, and those still alive (not deallocated).
+    pub cb_made: u64,
+    pub cb_live: u64,
     /// What gathering the previous sample took.
     pub gather_us: u64,
     /// `VICTORY_PROFILE_CALLS`: the detailed page's line on the busiest title thread, and the
@@ -488,6 +491,7 @@ pub fn detailed_lines(s: &Sample) -> Vec<String> {
         thousands(s.held_warnings),
         thousands(s.per_second(s.held_waits).round() as u64)
     ));
+    out.push(format!("COMMAND BUFFERS ALIVE {} OF {} MADE", thousands(s.cb_live), thousands(s.cb_made)));
     if let Some(t) = &s.title {
         out.push(format!("TITLE WORK REFUSED {}", thousands(t.pieces_refused)));
     }
@@ -552,6 +556,8 @@ pub fn log_line(s: &Sample) -> String {
         ("held_waits", s.held_waits.to_string()),
         ("gpu_failures", s.gpu_failures.to_string()),
         ("held_warnings", s.held_warnings.to_string()),
+        ("cb_made", s.cb_made.to_string()),
+        ("cb_live", s.cb_live.to_string()),
         ("console", log_name(&s.console.to_lowercase())),
         ("source", format!("{}x{}", s.source.0, s.source.1)),
         ("drawable", format!("{}x{}", s.drawable.0, s.drawable.1)),
@@ -694,6 +700,7 @@ fn gather(prev: &mut Totals) -> Sample {
     s.dstorage_bytes = since(&mut prev.dstorage[1], ds[1]);
     s.gpu_failures = victory_metal::stats::failures();
     s.held_warnings = HELD_WARNINGS.load(Relaxed);
+    (s.cb_made, s.cb_live) = victory_metal::stats::command_buffers();
     prev.at = Some(started);
     s
 }
@@ -832,6 +839,8 @@ mod tests {
             held_waits: 120,
             gpu_failures: 0,
             held_warnings: 1,
+            cb_made: 5000,
+            cb_live: 40,
             gather_us: 300,
             profile_busiest: None,
             profile_lines: Vec::new(),
@@ -895,6 +904,7 @@ mod tests {
                 "DSTORAGE 120 REQUESTS/S  85.0 MIB/S",
                 "LIBRARIES 2,950 FROM CACHE  12 CONVERTED",
                 "GPU FAILED BUFFERS 0  HELD WARNINGS 1  WAITS 120/S",
+                "COMMAND BUFFERS ALIVE 40 OF 5,000 MADE",
                 "TITLE WORK REFUSED 0",
                 "STATS GATHER 0.30 MS/S",
             ]

@@ -60,7 +60,7 @@ constant float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 struct Knobs {
     float level; float fixed_level; float strength; float radius;
     float near_z; float tan_y; uint width; uint height;
-    float follow; float most; float air; uint cube_hue;
+    float follow; float most; float air; uint cube_hue; float reflect_most;
 };
 constant uint HUE = 2 * NC + 1;
 
@@ -301,9 +301,25 @@ kernel void ambient_air(texture3d<float, access::read> before [[texture(1)]],
     if (has > cap) c.rgb *= cap / has;
     air.write(c, id);
 }
+
+// The reflections' history (R9G9B9E5 in 32-bit integers): no brighter than `reflect_most` times
+// the room's light, and a colour more than twice as strong in one channel as its grey pulled
+// towards that grey (nothing lit by the scene does that; a miss's sky or stale history does).
+kernel void ambient_reflect(texture2d<uint, access::read_write> kept [[texture(0)]],
+                            device const float4 *cells [[buffer(1)]],
+                            constant Knobs &k [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= kept.get_width() || id.y >= kept.get_height()) return;
+    float3 c = from_rgb9e5(kept.read(id).x);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = mix(c, float3(y), saturate((peak / max(y, 1e-6f) - 2.0f) * 0.5f));
+    float cap = k.reflect_most * max(dot(cells[NC].rgb, LUMA), 0.05f);
+    if (y > cap) c *= cap / y;
+    kept.write(uint4(to_rgb9e5(c), 0u, 0u, 0u), id);
+}
 "#;
 
-const KERNELS: [&str; 10] = [
+const KERNELS: [&str; 11] = [
     "ambient_cells",
     "ambient_mean",
     "ambient_place_d",
@@ -314,6 +330,7 @@ const KERNELS: [&str; 10] = [
     "ambient_raise_c",
     "ambient_air",
     "ambient_cube",
+    "ambient_reflect",
 ];
 const CELLS_K: usize = 0;
 const MEAN_K: usize = 1;
@@ -322,6 +339,7 @@ const GATHER_K: usize = 4;
 const RAISE_K: usize = 6;
 const AIR_K: usize = 8;
 const CUBE_K: usize = 9;
+const REFLECT_K: usize = 10;
 
 type Pso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -343,6 +361,7 @@ struct Knobs {
     most: f32,
     air: f32,
     cube_hue: u32,
+    reflect_most: f32,
 }
 
 /// The estimate's kernels, buffers and state (one per `Metal`).
@@ -355,8 +374,10 @@ pub(crate) struct Ambient {
     kept: victory_platform::shared::Flag,
     /// A copy of the air's volume to read while it is bounded, by size and format.
     scratch: Shared<Option<Tex>>,
-    /// Passes encoded, by role (resolve, radiance, air, ambient map).
-    encoded: Atom<[u64; 4]>,
+    /// The same for the particles' light volume (another size: one copy each, no churn).
+    scratch_alpha: Shared<Option<Tex>>,
+    /// Passes encoded, by role (resolve, radiance, air, ambient map, alpha, reflect).
+    encoded: Atom<[u64; 6]>,
 }
 
 impl Metal {
@@ -400,8 +421,8 @@ impl Metal {
             .ok_or_else(|| "no buffers for the indirect light's estimate".to_string())
     }
 
-    /// Ambient passes encoded so far: resolve, radiance, air, ambient map.
-    pub fn ambient_encoded(&self) -> [u64; 4] {
+    /// Ambient passes encoded so far: resolve, radiance, air, ambient map, alpha, reflect.
+    pub fn ambient_encoded(&self) -> [u64; 6] {
         self.ambient.encoded.get()
     }
 
@@ -448,6 +469,8 @@ impl Metal {
         match pass.role {
             AmbientRole::Resolve if !fixed && !self.ambient.kept.get() => return Ok(()),
             AmbientRole::Air if fixed || s.air <= 0.0 || !self.ambient.kept.get() => return Ok(()),
+            AmbientRole::Alpha if fixed || s.alpha <= 0.0 || !self.ambient.kept.get() => return Ok(()),
+            AmbientRole::Reflect if fixed || s.reflect <= 0.0 || !self.ambient.kept.get() => return Ok(()),
             AmbientRole::Radiance | AmbientRole::Cube if fixed => return Ok(()),
             _ => {}
         }
@@ -469,7 +492,14 @@ impl Metal {
                     && depth_kind.is_some()
             }
             AmbientRole::Radiance => usage.contains(MTLTextureUsage::ShaderRead) && image.textureType() == MTLTextureType::Type2D,
-            AmbientRole::Air => usage.contains(MTLTextureUsage::ShaderWrite) && image.textureType() == MTLTextureType::Type3D,
+            AmbientRole::Air | AmbientRole::Alpha => {
+                usage.contains(MTLTextureUsage::ShaderWrite) && image.textureType() == MTLTextureType::Type3D
+            }
+            AmbientRole::Reflect => {
+                image.pixelFormat() == MTLPixelFormat::R32Uint
+                    && image.textureType() == MTLTextureType::Type2D
+                    && usage.contains(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)
+            }
             AmbientRole::Cube => usage.contains(MTLTextureUsage::ShaderRead) && image.textureType() == MTLTextureType::Type2D,
         };
         if !check {
@@ -494,12 +524,13 @@ impl Metal {
             height: height as u32,
             follow: FOLLOW,
             most: MOST,
-            air: s.air,
+            air: if pass.role == AmbientRole::Alpha { s.alpha } else { s.air },
             cube_hue: u32::from(s.cube_hue),
+            reflect_most: s.reflect,
         };
         // The air is read from a copy while its volume is written.
-        let scratch = if pass.role == AmbientRole::Air {
-            let mut kept = self.ambient.scratch.borrow_mut();
+        let scratch = if matches!(pass.role, AmbientRole::Air | AmbientRole::Alpha) {
+            let mut kept = if pass.role == AmbientRole::Alpha { self.ambient.scratch_alpha.borrow_mut() } else { self.ambient.scratch.borrow_mut() };
             let fits = kept.as_ref().is_some_and(|t| {
                 t.width() == width && t.height() == height && t.depth() == image.depth() && t.pixelFormat() == image.pixelFormat()
             });
@@ -588,6 +619,14 @@ impl Metal {
                 run(CUBE_K, [256, 1, 1], [256, 1, 1]);
                 encoded[3] += 1;
             }
+            AmbientRole::Alpha => {
+                run(AIR_K, [width, height, image.depth()], [8, 8, 2]);
+                encoded[4] += 1;
+            }
+            AmbientRole::Reflect => {
+                run(REFLECT_K, [width, height, 1], [8, 8, 1]);
+                encoded[5] += 1;
+            }
         }
         self.ambient.encoded.set(encoded);
         if let Some((f, started)) = order {
@@ -635,5 +674,59 @@ mod tests {
             }
         }
         assert_eq!(rgb9e5([1.0, 1.0, 1.0]), 256 | 256 << 9 | 256 << 18 | 16 << 27);
+    }
+
+    fn settings() -> AmbientSettings {
+        AmbientSettings { level: 0.8, constant: 0.0, shade: [1.0, 0.6], air: 1.5, cube_hue: false, alpha: 4.0, reflect: 0.5 }
+    }
+
+    fn texel(m: &Metal, t: &crate::gfx::Texture, at: usize) -> [f32; 3] {
+        let mut out = vec![0u8; 4 * 4 * 4];
+        m.read_texture(t, 0, 0, &mut out, 16, 0);
+        from_rgb9e5(u32::from_le_bytes(out[at * 4..at * 4 + 4].try_into().unwrap()))
+    }
+
+    /// The reflections' guard caps a reflection at `reflect` times the light around (here the
+    /// floor of 0.05, no radiance kept yet) and leaves a dimmer one alone; off (0) it does nothing.
+    #[test]
+    fn the_reflection_guard_caps_bright_texels_only() {
+        let Ok(m) = Metal::new() else { return };
+        let mut d = TextureDesc::d2(Format::R32Uint, 4, 4);
+        d.unordered_access = true;
+        let t = m.create_texture(&d).unwrap();
+        let mut words = vec![rgb9e5([0.002, 0.002, 0.002]); 16];
+        words[0] = rgb9e5([1.0, 1.0, 1.0]);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        m.upload_texture(&t, 0, 0, &bytes, 16, 0);
+        m.ambient.kept.set(true);
+        let pass = |s| AmbientPass { role: AmbientRole::Reflect, image: &t, depth: None, settings: s };
+        m.ambient_run(&[pass(AmbientSettings { reflect: 0.0, ..settings() })]).unwrap();
+        assert!(texel(&m, &t, 0)[0] > 0.9, "off: untouched");
+        assert_eq!(m.ambient_encoded()[5], 0);
+        m.ambient_run(&[pass(settings())]).unwrap();
+        let (bright, dim) = (texel(&m, &t, 0), texel(&m, &t, 1));
+        for v in bright {
+            assert!((v - 0.025).abs() < 0.002, "capped at 0.5 x 0.05: {bright:?}");
+        }
+        assert!((dim[0] - 0.002).abs() < 0.0001, "{dim:?}");
+        assert_eq!(m.ambient_encoded()[5], 1);
+    }
+
+    /// The particles' volume is bounded like the air, by its own multiple, with a copy of its own.
+    #[test]
+    fn the_particles_volume_is_capped_by_the_alpha_multiple() {
+        let Ok(m) = Metal::new() else { return };
+        let mut d = TextureDesc::d2(Format::Rg11b10Float, 4, 4);
+        d.dim = TexDim::D3;
+        d.depth_or_layers = 4;
+        d.unordered_access = true;
+        let t = m.create_texture(&d).unwrap();
+        m.ambient.kept.set(true);
+        let pass = |s| AmbientPass { role: AmbientRole::Alpha, image: &t, depth: None, settings: s };
+        m.ambient_run(&[pass(AmbientSettings { alpha: 0.0, ..settings() })]).unwrap();
+        assert_eq!(m.ambient_encoded()[4], 0, "off: not encoded");
+        m.ambient_run(&[pass(settings())]).unwrap();
+        assert_eq!(m.ambient_encoded()[4], 1);
+        assert_eq!(m.ambient_encoded()[2], 0, "the air's counter is its own");
     }
 }

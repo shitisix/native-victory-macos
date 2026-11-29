@@ -349,15 +349,20 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
         return None;
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
-    // the console does not have it.
-    refuse(&file);
+    // the console does not have it. A lookup (`GetModuleHandle`) of a DLL not
+    // mapped yet is no policy refusal: the title probes for its own DLLs
+    // before `LoadLibrary` maps them, so only loads are logged.
+    if load {
+        refuse(&file);
+    }
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }
 
+static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Logs a DLL name the title is refused, once.
 fn refuse(file: &str) {
-    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if refused.contains(&file) {
@@ -869,6 +874,11 @@ mod tests {
         assert!(LoadLibraryW(w("wininet.dll").as_ptr()).is_null());
         assert!(LoadLibraryA(c"C:\\Windows\\System32\\urlmon".as_ptr().cast()).is_null());
         assert!(GetModuleHandleW(w("WININET.DLL").as_ptr()).is_null());
+        // A probe is not a refusal; the load is.
+        assert!(GetModuleHandleW(w("Probe_Only_Title.DLL").as_ptr()).is_null());
+        let logged = |n: &str| REFUSED.lock().unwrap().iter().any(|r| r == n);
+        assert!(!logged("probe_only_title.dll"));
+        assert!(logged("wininet.dll"));
         assert_eq!(
             // SAFETY: reads this thread's last error.
             unsafe { windows_sys::Win32::Foundation::GetLastError() },

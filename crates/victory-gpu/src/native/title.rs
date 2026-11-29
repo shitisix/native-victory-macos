@@ -261,7 +261,7 @@ impl<B: PresentBackend> Outbox<B> {
             let refs: Vec<&NativeList<B>> = p.lists.iter().map(|l| &**l).collect();
             let waits: Vec<(&B::Fence, u64)> = p.waits.iter().map(|(f, v)| (&**f, *v)).collect();
             let signals: Vec<(&B::Fence, u64)> = p.signals.iter().map(|(f, v)| (&**f, *v)).collect();
-            if let Err(e) = self.host.execute_lists(&p.queue, &refs, &waits, &signals, super::host::list_threads()) {
+            if let Err(e) = victory_metal::metal::autoreleased(|| self.host.execute_lists(&p.queue, &refs, &waits, &signals, super::host::list_threads())) {
                 self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(error = %e, "a piece of title work was refused");
             }

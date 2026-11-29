@@ -112,17 +112,21 @@ pub(crate) fn with_title<R>(f: impl FnOnce(&mut MetalTitle) -> R) -> Option<R> {
             }
         }
     }
-    let result = guard.as_mut().map(|t| {
-        mirror_queued(&mut t.0);
-        drop_queued();
-        f(&mut t.0)
+    // In an autorelease pool: the title's threads never drain one, and what Metal autoreleases in
+    // a call (command buffers, encoders, descriptors) would live as long as the thread.
+    let result = victory_metal::metal::autoreleased(|| {
+        guard.as_mut().map(|t| {
+            mirror_queued(&mut t.0);
+            drop_queued();
+            f(&mut t.0)
+        })
     });
     // `VICTORY_ENCODE_OFF_TITLE`: what the call ticketed is prepared, encoded and committed
     // without `TITLE`.
     let outbox = (*guard).as_ref().filter(|t| !t.0.outbox.is_empty()).map(|t| t.0.outbox.clone());
     drop(guard);
     if let Some(outbox) = outbox {
-        outbox.help();
+        victory_metal::metal::autoreleased(|| outbox.help());
     }
     result
 }
@@ -197,20 +201,22 @@ fn start_timer() {
                     victory_platform::section_span!("timer.interval", now.saturating_sub(last));
                     last = now;
                 }
-                let mut guard = lock();
-                let outbox = if let Some(t) = guard.as_mut() {
-                    // Its pump may run held work, which reads the heaps.
-                    mirror_queued(&mut t.0);
-                    drop_queued();
-                    refresh(&mut t.0);
-                    Some(t.0.outbox.clone()).filter(|o| !o.is_empty())
-                } else {
-                    None
-                };
-                drop(guard);
-                if let Some(outbox) = outbox {
-                    outbox.help();
-                }
+                victory_metal::metal::autoreleased(|| {
+                    let mut guard = lock();
+                    let outbox = if let Some(t) = guard.as_mut() {
+                        // Its pump may run held work, which reads the heaps.
+                        mirror_queued(&mut t.0);
+                        drop_queued();
+                        refresh(&mut t.0);
+                        Some(t.0.outbox.clone()).filter(|o| !o.is_empty())
+                    } else {
+                        None
+                    };
+                    drop(guard);
+                    if let Some(outbox) = outbox {
+                        outbox.help();
+                    }
+                });
             }
         });
 }
@@ -1490,12 +1496,38 @@ pub(crate) fn clear_unordered(this: This, cpu: u64, values: [u32; 4], float: boo
 fn drop_programs() -> Option<&'static std::collections::HashSet<String>> {
     static SET: OnceLock<Option<std::collections::HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| {
-        let v = std::env::var("VICTORY_DROP_PROGRAMS").ok()?;
-        let set: std::collections::HashSet<String> =
-            v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| h.len() == 16).collect();
+        let set = programs_dropped(
+            std::env::var("VICTORY_DROP_PROGRAMS").ok().as_deref(),
+            std::env::var("VICTORY_SKIP_MOTION_BLUR").ok().as_deref(),
+        );
         (!set.is_empty()).then_some(set)
     })
     .as_ref()
+}
+
+/// The title's motion blur downsample, four variants of `CS_MotionBlurDownSample*` (names in
+/// passmap/names.tsv). Its later passes then find no movement and blur nothing.
+const MOTION_BLUR_DOWNSAMPLE: [&str; 4] =
+    ["51e19585b4753814", "aaabcd7a8ec90db8", "9f3ecb8d133084bf", "2a00e6082220d9a5"];
+
+/// The programs whose work is dropped: `VICTORY_DROP_PROGRAMS`' hashes, and with
+/// `VICTORY_SKIP_MOTION_BLUR` set (anything but empty or `0`) the motion blur's downsample.
+///
+/// `VICTORY_SKIP_MOTION_BLUR=1` (off by default): at 12-14 frames a second the blur, which is by
+/// the movement of one frame, smears twice as long as at the console's 30 and its tiles paste
+/// blocks of an older picture on camera turns. Found by mandy 504ea0e41 / voidopcode a0aa988
+/// (GPL-3.0); leaving out a later pass instead pastes stale tiles.
+fn programs_dropped(list: Option<&str>, motion_blur: Option<&str>) -> std::collections::HashSet<String> {
+    let mut set: std::collections::HashSet<String> = list
+        .unwrap_or("")
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16)
+        .collect();
+    if motion_blur.is_some_and(|v| !matches!(v.trim(), "" | "0")) {
+        set.extend(MOTION_BLUR_DOWNSAMPLE.iter().map(|h| (*h).to_owned()));
+    }
+    set
 }
 
 /// `VICTORY_UNLOCKED_ROOT_ARGS` (default on; `0` restores the old path): `SetPipelineState` and
@@ -1670,6 +1702,7 @@ fn pipe_made(t: &mut MetalTitle, key: usize, targets: &TargetFormats) -> Pipe<Me
         for (_, s) in stages.iter().filter(|(_, s)| !s.native_ready()) {
             crate::pipeline::prewarm_next(s);
         }
+        PUT_EVENTS.fetch_add(1, Ordering::Relaxed);
         let n = PUT_OFF.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(frame, put_off = n, "pipelines put off for their translations so far");
@@ -1711,6 +1744,10 @@ fn path_of(key: usize) -> Option<(super::paths::Origin, super::paths::Kind)> {
 
 /// What the current frame has left of its budget for new pipelines (zero: spent).
 fn frame_left() -> std::time::Duration {
+    if let Some(until) = WAIT_UNTIL.with(|w| w.get()) {
+        // `VICTORY_WAIT_PIPELINES=1`: a draw waits for its pipeline; the budget is what is left of its wait.
+        return until.saturating_duration_since(std::time::Instant::now());
+    }
     BUDGET.lock().unwrap_or_else(|e| e.into_inner()).left(crate::frame::current(), std::time::Instant::now(), crate::prewarm::FIRST_BIND_BUDGET)
 }
 
@@ -1737,10 +1774,30 @@ fn compile_wait(t: &MetalTitle) -> std::time::Duration {
 /// When this frame made its first new pipeline, and pipelines put off since ([`pipe`]).
 static BUDGET: Mutex<crate::prewarm::FrameBudget> = Mutex::new(crate::prewarm::FrameBudget::new());
 static PUT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Every decision to put a pipeline off, repeats included (`PUT_OFF` counts the first only).
+static PUT_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// While a draw waits for its pipeline (`VICTORY_WAIT_PIPELINES=1`): when it stops waiting.
+    static WAIT_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_WAIT_PIPELINES=1` (default off): a draw whose render pipeline is put off (its shaders
+/// not translated within the frame's budget, or Metal still compiling) waits for it, up to
+/// [`WAIT_PIPELINES_MAX`], instead of being dropped; past that it is dropped and logged.
+fn wait_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_set!("VICTORY_WAIT_PIPELINES"))
+}
+
+const WAIT_PIPELINES_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+/// Draws that waited, those that got their pipeline, and the time spent waiting (microseconds).
+static WAITED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Runs a translation `what` names on a thread of its own, once at a time per name, for a
 /// pipeline put off past the frame's budget ([`guess`]).
 fn put_off(what: String, translate: impl FnOnce() + Send + 'static) {
+    PUT_EVENTS.fetch_add(1, Ordering::Relaxed);
     static RUNNING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(what.clone()) {
         return;
@@ -1836,8 +1893,8 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let uav_clears = UAV_CLEARS.load(Ordering::Relaxed);
     // The indirect light's estimate (`native::ambient`): passes run after the resolve, the
     // radiance and the air programs.
-    let [ambient_resolve, ambient_radiance, ambient_air, ambient_cube] = with_title(|t| t.host.backend.ambient_encoded()).unwrap_or_default();
-    tracing::info!(frame, ambient_resolve, ambient_radiance, ambient_air, ambient_cube, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, indirect_sanitized = s.records, indirect_cut = s.cut, indirect_emptied = s.emptied, uav_clears, "native draws so far");
+    let [ambient_resolve, ambient_radiance, ambient_air, ambient_cube, ambient_alpha, ambient_reflect] = with_title(|t| t.host.backend.ambient_encoded()).unwrap_or_default();
+    tracing::info!(frame, ambient_resolve, ambient_radiance, ambient_air, ambient_cube, ambient_alpha, ambient_reflect, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, indirect_sanitized = s.records, indirect_cut = s.cut, indirect_emptied = s.emptied, uav_clears, "native draws so far");
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {
         let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
@@ -2475,6 +2532,16 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
     let rect = l.topology == 17;
     let targets = l.targets.clone();
     l.rect_ids = false;
+    let mut waited: Option<std::time::Instant> = None;
+    struct ClearWait;
+    impl Drop for ClearWait {
+        fn drop(&mut self) {
+            WAIT_UNTIL.with(|w| w.set(None));
+        }
+    }
+    let _clear = ClearWait;
+    let (made, rect) = loop {
+    let events = (t.shaders.put_off, PUT_EVENTS.load(Ordering::Relaxed));
     let made = pipe(t, l.pipeline, &targets);
     let described = match made {
         Pipe::Render(..) if rect && !mesh => described_rects(t, l, l.pipeline),
@@ -2500,6 +2567,38 @@ fn graphics(t: &mut MetalTitle, l: &mut MetalList, mesh: bool) -> Option<bool> {
             return None;
         }
         (p, _) => (p, false),
+    };
+    if wait_pipelines() && matches!(made, Pipe::Refused) && events != (t.shaders.put_off, PUT_EVENTS.load(Ordering::Relaxed)) {
+        match waited {
+            None => {
+                // Put off: asked again, now allowed to wait for the translation and for Metal.
+                let began = std::time::Instant::now();
+                waited = Some(began);
+                WAIT_UNTIL.with(|w| w.set(Some(began + WAIT_PIPELINES_MAX)));
+                WAITED[0].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Some(began) => {
+                WAIT_UNTIL.with(|w| w.set(None));
+                let us = began.elapsed().as_micros() as u64;
+                WAITED[2].fetch_add(us, Ordering::Relaxed);
+                tracing::warn!(waited_ms = us / 1000, pipeline = ?l.pipeline, "a draw waited for its pipeline and it is still not made: dropped");
+                break (made, rect);
+            }
+        }
+    }
+    if let Some(began) = waited.take() {
+        WAIT_UNTIL.with(|w| w.set(None));
+        let us = began.elapsed().as_micros() as u64;
+        WAITED[2].fetch_add(us, Ordering::Relaxed);
+        if matches!(made, Pipe::Render(..)) {
+            let n = WAITED[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(waited_draws = WAITED[0].load(Ordering::Relaxed), got = n, waited_ms_total = WAITED[2].load(Ordering::Relaxed) / 1000, last_ms = us / 1000, "draws waited for their pipelines (VICTORY_WAIT_PIPELINES)");
+            }
+        }
+    }
+    break (made, rect);
     };
     let Pipe::Render(pso, binding) = made else {
         dropped("a draw without a host render pipeline (refused or not translated)");
@@ -3507,10 +3606,12 @@ fn probe_serve() {
             line.started
         };
         let began = std::time::Instant::now();
-        if let Some(mut plan) = with_title(|t| t.probe_plan()).flatten() {
-            plan.run(PROBE_SWEEP, &mut scratch);
-            with_title(|t| t.probe_apply(plan));
-        }
+        victory_metal::metal::autoreleased(|| {
+            if let Some(mut plan) = with_title(|t| t.probe_plan()).flatten() {
+                plan.run(PROBE_SWEEP, &mut scratch);
+                with_title(|t| t.probe_apply(plan));
+            }
+        });
         let took = began.elapsed();
         {
             let mut line = PROBES.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3550,7 +3651,7 @@ fn serve() {
                 line = LINE.1.wait(line).unwrap_or_else(|e| e.into_inner());
             }
         };
-        run_job(job.0);
+        victory_metal::metal::autoreleased(|| run_job(job.0));
         victory_platform::frame::chain::signalled(LINE_OBJ);
         let mut line = LINE.0.lock().unwrap_or_else(|e| e.into_inner());
         line.1 = false;
@@ -3689,4 +3790,60 @@ pub(crate) fn locked<R>(f: impl FnOnce(Option<&mut MetalTitle>) -> R) -> R {
 /// Counters of the host for tests and the frame line.
 pub fn stats() -> Option<super::title::Stats> {
     with_title(|t| t.stats.clone())
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    /// A draw that waits for its pipeline is given what is left of its wait as the frame's budget
+    /// (so budget put-offs translate inline and Metal's compile wait is that long); outside the
+    /// wait the budget is the frame's own.
+    #[test]
+    fn a_waiting_draw_sees_the_time_left_of_its_wait_as_the_budget() {
+        WAIT_UNTIL.with(|w| w.set(Some(std::time::Instant::now() + WAIT_PIPELINES_MAX)));
+        let left = frame_left();
+        assert!(left > std::time::Duration::from_secs(1) && left <= WAIT_PIPELINES_MAX, "{left:?}");
+        WAIT_UNTIL.with(|w| w.set(Some(std::time::Instant::now() - std::time::Duration::from_millis(1))));
+        assert!(frame_left().is_zero(), "a spent wait leaves no budget: the draw is dropped");
+        WAIT_UNTIL.with(|w| w.set(None));
+    }
+
+    /// `PUT_EVENTS` counts repeats too, which `PUT_OFF` does not (a translation already running is
+    /// not counted again), so a repeated draw of a pipeline still being translated waits.
+    #[test]
+    fn a_repeated_put_off_is_an_event() {
+        let before = PUT_EVENTS.load(Ordering::Relaxed);
+        put_off("wait-test".into(), || std::thread::sleep(std::time::Duration::from_millis(50)));
+        put_off("wait-test".into(), || {});
+        assert!(PUT_EVENTS.load(Ordering::Relaxed) - before >= 2);
+    }
+
+    /// Objects autoreleased inside `autoreleased` are drained when it returns, on any thread.
+    #[test]
+    fn autoreleased_runs_its_body_and_returns_its_value() {
+        let v = std::thread::spawn(|| victory_metal::metal::autoreleased(|| 7)).join().unwrap();
+        assert_eq!(v, 7);
+    }
+}
+
+#[cfg(test)]
+mod picture_switch_tests {
+    use super::*;
+
+    /// `VICTORY_SKIP_MOTION_BLUR` adds the four downsample variants to the dropped programs, and
+    /// nothing else; unset, empty and `0` add nothing.
+    #[test]
+    fn motion_blur_skip_is_off_unless_asked() {
+        assert!(programs_dropped(None, None).is_empty());
+        assert!(programs_dropped(Some(""), Some("0")).is_empty());
+        assert!(programs_dropped(Some(""), Some("")).is_empty());
+        let on = programs_dropped(None, Some("1"));
+        assert_eq!(on.len(), 4);
+        assert!(on.contains("9f3ecb8d133084bf"));
+        let both = programs_dropped(Some("AAAAAAAAAAAAAAAA, bad"), Some("1"));
+        assert_eq!(both.len(), 5);
+        assert!(both.contains("aaaaaaaaaaaaaaaa"));
+        assert_eq!(programs_dropped(Some("aaaaaaaaaaaaaaaa"), None).len(), 1);
+    }
 }
