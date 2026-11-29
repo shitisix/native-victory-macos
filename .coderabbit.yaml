@@ -1,0 +1,47 @@
+# CodeRabbit configuration for this repository.
+language: en-US
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  path_filters:
+    - "!target/**"
+    - "!runs/**"
+    - "!scratch/**"
+  path_instructions:
+    - path: "crates/victory-gpu/src/native/**"
+      instructions: |
+        Lock ordering in the native host. The host has one global lock (TITLE) and several shared maps. Check which locks
+        a changed path holds and in what order it takes others; the order is once, then strides, then resources. A read
+        lock held across code that can queue a writer on the same lock deadlocks (std RwLock queues readers behind a
+        waiting writer). Flag any new lock without a note in docs/native-host.md, any work moved off TITLE without a
+        statement of what it now races with, and any write into title memory from the host that is not recorded in the
+        write ledger. New behaviour must be behind a VICTORY_* switch, default off.
+    - path: "crates/victory-hle/**"
+      instructions: |
+        HLE sync and memory. Wait-all must take every object or none, in address order, and must never call set() on a
+        manual-reset event to give back. Check lock order and that no lock is held while calling into the title.
+    - path: "crates/victory-shader/**"
+      instructions: |
+        ISA semantics in the translator. Each lowering must follow RDNA2 behaviour: flush-to-zero and denormal rules per
+        operation, DX10 clamp, round-to-nearest-even, EXEC and VCC handling, wave64 versus 32-lane halves. A change cites
+        the ISA rule and has a unit test with a CPU model (semantics_tests.rs) or an oracle result. Flag guesses that
+        are not marked as guesses.
+    - path: "crates/victory-gfx10-interp/**"
+      instructions: |
+        ISA semantics in the interpreter. It is the reference the translator is judged against, so every opcode family
+        must name its source (ISA text, hardware measurement, or marked as a guess). Check lane masks, SCC, EXEC writes
+        and approximate-result marking.
+    - path: "**/*.sh"
+      instructions: |
+        Scripts run on macOS /bin/bash 3.2: no declare -A, no mapfile, no ${var,,}, no `&>>`. Never wait with
+        `pgrep -f <pattern>` when the waiting command line contains the pattern (it matches itself); wait on a marker
+        file or a PID. No hardcoded personal paths, host names or IP addresses: use environment variables such as NV_WORK.
+    - path: "**"
+      instructions: |
+        No game data of any kind: no binaries, lifted code, captures, snapshots, strings from the game, images or audio,
+        no SDK files. No personal names, emails, absolute paths of a person's machine, host names, IP addresses or tokens.
+        The game is only ever named as "the Xbox Series build (1.0.2.1) of a 2026 open-world title". Claims in pull
+        requests need a number, a configuration and where it was measured (game, replay, unmeasured).
+chat:
+  auto_reply: true
