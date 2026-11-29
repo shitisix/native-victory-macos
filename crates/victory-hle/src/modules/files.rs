@@ -85,7 +85,7 @@ pub fn mount_at(letter: char, root: &Path) {
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own). An empty root is the current directory, as it is to a
 /// path joined to it: it is the title's folder when the title is run by its
-/// file name alone (`victory run GTA6.exe`).
+/// file name alone (`victory run game.exe`).
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
@@ -523,7 +523,7 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
-// fail there instead of faulting into its handler; Grand Theft Auto VI's
+// fail there instead of faulting into its handler; the game's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first.
@@ -570,6 +570,7 @@ pub extern "system" fn ReadFile(
 /// The host CRT reads large requests straight into the caller's buffer.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
     let _writing = victory_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
+    victory_core::crash::hle::wrote(victory_core::crash::hle::READ_FILE_MODULE, buffer as u64, size.saturating_mul(count) as u64);
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
     )

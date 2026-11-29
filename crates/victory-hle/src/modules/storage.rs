@@ -26,7 +26,7 @@ pub const IID: Guid = Guid::new(
     [0x8b, 0x27, 0x95, 0xfc, 0x02, 0xd0, 0xf7, 0x5d],
 );
 
-/// As Grand Theft Auto VI (2026) asks for it; it calls 0x20 (path) and 0x28
+/// As the game (2026) asks for it; it calls 0x20 (path) and 0x28
 /// (space) with the same arguments.
 pub const IID_2026: Guid = Guid::new(
     0x41a4_e10c,
@@ -54,9 +54,9 @@ fn folder() -> Option<String> {
     }
     #[cfg(windows)]
     return super::files::mount(&storage).map(|letter| format!("{letter}:\\"));
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     return crate::host_posix::files::mount(&storage).map(|letter| format!("{letter}:\\"));
-    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "x86_64"))))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     None
 }
 

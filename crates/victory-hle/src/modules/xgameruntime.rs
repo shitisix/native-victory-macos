@@ -222,7 +222,7 @@ pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64)
 
 /// The stub prefers this one when present. It passes the same three values
 /// and a pointer to the title's initialisation options, null unless the
-/// title initialises with options (Grand Theft Auto VI does not).
+/// title initialises with options (the game does not).
 pub extern "system" fn InitializeApiImplEx2(
     version: u64,
     build: u64,
@@ -338,7 +338,8 @@ mod tests {
             let f = proc(name) as usize;
             #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
             // SAFETY: a bridge stub of one of our functions.
-            return unsafe { victory_loader::native::call_win64(f, args) };
+            return unsafe { crate::title::call_win64(f, args) };
+            // Without a loaded title (this test) an arm64 host hands out the functions themselves.
             #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
             // SAFETY: our functions, up to three integer arguments.
             unsafe {

@@ -11,19 +11,24 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod abi;
 mod host;
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 mod host_posix;
 pub mod modules;
 pub(crate) mod title;
+/// The arm64 host's side: threads, imports, objects and callbacks for recompiled title code.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use title::arm64;
 /// What the native macOS run path needs of the POSIX host: the drive table.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 pub mod posix {
     pub use crate::host_posix::files::{mount, mount_at};
     pub use crate::host_posix::ucrt::set_command_line;
 
     /// Signals a title event handle (what a fence completion does for `SetEventOnCompletion`).
     pub fn set_event(handle: usize) {
+        crate::host_posix::fence_event(handle);
         crate::host_posix::SetEvent(handle as *mut std::ffi::c_void);
     }
 }
@@ -31,7 +36,7 @@ mod registry;
 pub mod runtime;
 // shortcut: macOS x86_64 only while `host_posix` is its one user; dstorage's own table (#130)
 // can call it once both land, with the gate widened to `not(windows)`.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 mod win32_errors;
 
 pub use host::HostPolicy;

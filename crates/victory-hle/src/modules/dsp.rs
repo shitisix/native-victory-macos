@@ -348,6 +348,9 @@ pub extern "system" fn XDspSubmitCommand(
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
+    // The output block is written before the status says so (release: a weakly ordered host
+    // would otherwise let another thread see `completed` before the samples).
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
     // SAFETY: the status block is read by title code on other threads.
     unsafe {
         std::ptr::write_volatile(&mut status.submitted, next);

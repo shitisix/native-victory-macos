@@ -12,7 +12,7 @@
 //! Mixed audio leaves through the host's WASAPI, which titles and
 //! middleware reach through COM like on PC. fmod's console build sets up
 //! the coprocessor inside `System_Create` and waits there for its first
-//! command to be acknowledged; Grand Theft Auto VI uses only XMA contexts.
+//! command to be acknowledged; the game uses only XMA contexts.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -386,15 +386,22 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
+    /// An acquire load: the title publishes a context as x86 code does (its stores in order),
+    /// and on a weakly ordered host (arm64) a plain load could see a new "output valid" bit
+    /// with an old output address, and the decoder then wrote PCM into memory the title had
+    /// already given to something else.
     fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
+        // SAFETY: inside the context array, 4-byte aligned; the title reads and writes it
         // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        unsafe { (*self.0.add(word).cast::<std::sync::atomic::AtomicU32>()).load(std::sync::atomic::Ordering::Acquire) }
     }
 
+    /// A release store: the output block's samples are visible before the write index moves.
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        unsafe {
+            (*self.0.add(word).cast::<std::sync::atomic::AtomicU32>()).store(value, std::sync::atomic::Ordering::Release)
+        }
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -905,10 +912,12 @@ extern "system" fn submit(
         && let Some(bytes) = heap_bytes(notification, size_of::<u32>())
     {
         let ptr = bytes.as_mut_ptr();
+        // Release: what the command did is visible before the title sees the notification.
         if (ptr as usize).is_multiple_of(align_of::<u32>()) {
             // SAFETY: a 4-byte aligned u32 inside a live heap block.
-            unsafe { ptr.cast::<u32>().write_volatile(1) };
+            unsafe { (*ptr.cast::<std::sync::atomic::AtomicU32>()).store(1, std::sync::atomic::Ordering::Release) };
         } else {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             for (i, byte) in 1u32.to_le_bytes().into_iter().enumerate() {
                 // SAFETY: `bytes` holds 4 bytes inside a live heap block.
                 unsafe { ptr.add(i).write_volatile(byte) };

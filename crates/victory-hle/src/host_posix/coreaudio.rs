@@ -108,6 +108,8 @@ struct Shared {
     bytes: u32,
     started: AtomicBool,
     closing: AtomicBool,
+    /// `VICTORY_MUTE=1`: the frames are rendered as usual, then zeroed.
+    mute: bool,
 }
 
 pub struct CoreAudio {
@@ -140,6 +142,9 @@ extern "C" fn refill(user: *mut c_void, queue: AudioQueueRef, buffer: *mut Audio
         } else {
             samples.fill(0.0);
         }
+        if shared.mute {
+            samples.fill(0.0);
+        }
         buffer.byte_size = shared.bytes;
         let status = AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null());
         // shortcut: runtime output failure is detected on enqueue, monitor queue state if a device can stop without another refill.
@@ -170,6 +175,7 @@ impl CoreAudio {
             bytes,
             started: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            mute: std::env::var("VICTORY_MUTE").is_ok_and(|v| v == "1"),
         }));
         let mut queue: AudioQueueRef = std::ptr::null_mut();
         // SAFETY: a valid format, our callback and its user data.

@@ -37,7 +37,6 @@ fn reservations() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 
 fn track(base: usize, len: usize) {
     reservations().insert(base, len);
-    #[cfg(target_arch = "x86_64")]
     crate::host_posix::adopt_region(base, len);
 }
 
@@ -57,7 +56,6 @@ pub(super) fn release_reservation(base: usize) {
     let Some(len) = reservations().get(&base).copied() else {
         return;
     };
-    #[cfg(target_arch = "x86_64")]
     crate::host_posix::forget_region(base);
     forget_physical(base, len);
     // SAFETY: a reservation we made and no longer track.
@@ -159,16 +157,17 @@ pub extern "system" fn XMemVirtualAlloc(
             Ok(p)
         })
     } else if commit {
-        let page = mem::page_size();
-        let start = at & !(page - 1);
+        // In title pages (4 KiB); a host page (16 KiB on arm64) shared with title pages outside
+        // the range gets the union of both protections (`host_posix::VirtualAlloc`).
+        let start = at & !0xFFF;
         let Some(end) = at
             .checked_add(size)
-            .and_then(|end| end.checked_next_multiple_of(page))
+            .and_then(|end| end.checked_next_multiple_of(0x1000))
         else {
             return std::ptr::null_mut();
         };
         // SAFETY: the title commits inside a reservation of its own.
-        unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| at as *mut u8)
+        unsafe { crate::host_posix::commit_title_pages(start, end, prot) }.map(|()| at as *mut u8)
     } else {
         return std::ptr::null_mut();
     };
@@ -383,7 +382,7 @@ mod tests {
     /// views back too, as `XMemFreeDefault` does. It used to give back only the address space:
     /// the old pool stayed mapped there for the GPU and aliases while the next allocation, given
     /// the same address, wrote other memory (issue #15, pages owned twice).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn virtual_free_gives_the_pool_backing_back_too() {
         const MEM_RELEASE: u32 = 0x8000;
@@ -407,7 +406,7 @@ mod tests {
     /// recommitted, a page reads zeros through the title address and the GPU's pool alike, and
     /// later writes reach both. It used to put anonymous memory in place of the pool's pages
     /// while the views and the GPU's pool table still showed the pool (issue #15).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn decommitting_pool_backed_memory_zeroes_the_pool() {
         use super::super::xmem_physical::{pool_shown_at, pools};

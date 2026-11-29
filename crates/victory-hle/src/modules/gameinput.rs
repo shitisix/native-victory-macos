@@ -559,15 +559,37 @@ impl State {
     }
 }
 
-/// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-/// 0.2 s that long after input starts, with or without focus. A key is a
-/// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-/// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+/// Debugging aid: `VICTORY_KEYS=<when>:<key>,...` presses keys with or without focus. `<when>` is
+/// seconds after input starts (the key is held 0.2 s), or a title frame counted in presents,
+/// `f<frame>` (held for that frame) or `f<first>-<last>` (held from the first to the last, both
+/// included), or frames since the world's first (`w<frame>`, `w<first>-<last>`,
+/// `victory_gpu::queue::world_frames`): boot and menus present a number of frames that changes
+/// from run to run, the world's frames reach the same place however fast it runs. A key is a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`,
+/// `Down`, `Left`, `Right` (the stand-in pad's table maps them to buttons).
 #[cfg(any(not(windows), feature = "diagnostics"))]
 fn scripted() -> Vec<u8> {
-    static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
-        let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
-        let keys = list.split(',').filter_map(|entry| {
+    static SCRIPT: LazyLock<(Instant, Vec<(When, u8)>)> =
+        LazyLock::new(|| (Instant::now(), parse_keys(&std::env::var("VICTORY_KEYS").unwrap_or_default())));
+    let (start, keys) = &*SCRIPT;
+    pressed(keys, start.elapsed(), victory_gpu::queue::presented(), victory_gpu::queue::world_frames())
+}
+
+/// When a scripted key is down ([`scripted`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(any(not(windows), feature = "diagnostics", test)), allow(dead_code))]
+enum When {
+    /// For 0.2 s from this long after input starts.
+    After(Duration),
+    /// From this title frame to that one, both included.
+    Frames(u64, u64),
+    /// From this many title frames after the world's first to that many, both included.
+    World(u64, u64),
+}
+
+#[cfg_attr(not(any(not(windows), feature = "diagnostics", test)), allow(dead_code))]
+fn parse_keys(list: &str) -> Vec<(When, u8)> {
+    list.split(',')
+        .filter_map(|entry| {
             let (at, key) = entry.split_once(':')?;
             let vk = match key.trim() {
                 "Enter" => 0x0D,
@@ -583,17 +605,35 @@ fn scripted() -> Vec<u8> {
                 }
                 _ => return None,
             };
-            Some((
-                Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                vk,
-            ))
-        });
-        (Instant::now(), keys.collect())
-    });
-    let (start, keys) = &*SCRIPT;
-    let now = start.elapsed();
+            let at = at.trim();
+            let range = |frames: &str| -> Option<(u64, u64)> {
+                let (first, last) = frames.split_once('-').unwrap_or((frames, frames));
+                let (first, last) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+                (last >= first).then_some((first, last))
+            };
+            let when = if let Some(frames) = at.strip_prefix('f') {
+                let (a, b) = range(frames)?;
+                When::Frames(a, b)
+            } else if let Some(frames) = at.strip_prefix('w') {
+                let (a, b) = range(frames)?;
+                When::World(a, b)
+            } else {
+                When::After(Duration::try_from_secs_f64(at.parse().ok()?).ok()?)
+            };
+            Some((when, vk))
+        })
+        .collect()
+}
+
+/// The keys of `keys` down at `now` after input started, in title frame `frame`.
+#[cfg_attr(not(any(not(windows), feature = "diagnostics", test)), allow(dead_code))]
+fn pressed(keys: &[(When, u8)], now: Duration, frame: u64, world: Option<u64>) -> Vec<u8> {
     keys.iter()
-        .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
+        .filter(|&&(when, _)| match when {
+            When::After(at) => (at..at + Duration::from_millis(200)).contains(&now),
+            When::Frames(first, last) => (first..=last).contains(&frame),
+            When::World(first, last) => world.is_some_and(|w| (first..=last).contains(&w)),
+        })
         .map(|&(_, vk)| vk)
         .collect()
 }
@@ -912,12 +952,36 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
+/// `VICTORY_TRACE_INPUT=1`: once a second, how many times the title called each reading method
+/// (current, next, previous, temporal), with the kinds it asked current readings for, against
+/// the title frame: to find what changes when the player gets control.
+fn trace_input(call: usize, kind: u32) {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_TRACE_INPUT").is_some_and(|v| v == "1"));
+    if !*ON {
+        return;
+    }
+    static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static KINDS: AtomicU32 = AtomicU32::new(0);
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    CALLS[call].fetch_add(1, Relaxed);
+    KINDS.fetch_or(kind, Relaxed);
+    let second = START.elapsed().as_secs();
+    if SECOND.swap(second, Relaxed) != second {
+        let calls = CALLS.each_ref().map(|c| c.swap(0, Relaxed));
+        let kinds = KINDS.swap(0, Relaxed);
+        tracing::info!(second, title_frame = victory_gpu::queue::presented(), world = ?victory_gpu::queue::world_frames(), ?calls, kinds = format!("{kinds:#x}"), "input reads");
+    }
+}
+
 extern "system" fn current_reading(
     this: This,
     kind: u32,
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_input(0, kind);
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -1010,6 +1074,7 @@ extern "system" fn next_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_input(1, kind);
     relative(this, reference, kind, device, out, true)
 }
 extern "system" fn previous_reading(
@@ -1019,6 +1084,7 @@ extern "system" fn previous_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    trace_input(2, kind);
     relative(this, reference, kind, device, out, false)
 }
 /// The device's reading at `time`, among those still kept.
@@ -1047,7 +1113,7 @@ fn token(out: *mut u64) -> HRESULT {
     S_OK
 }
 
-// shortcut: reading callbacks never run; Grand Theft Auto VI registers none
+// shortcut: reading callbacks never run; the game registers none
 // (it polls).
 extern "system" fn register_reading(
     _: This,
@@ -1060,6 +1126,12 @@ extern "system" fn register_reading(
 ) -> HRESULT {
     tracing::warn!("input reading callbacks are never called");
     token(out)
+}
+
+/// `register_reading` takes a float by value (its slot's signature is not the arm64 host's default).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn note_methods() {
+    let _ = crate::fn_addr!(register_reading);
 }
 
 /// Device callbacks run on our poll thread when a device comes or goes.
@@ -1249,7 +1321,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped (XInput has none). The host API that
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; Grand Theft Auto VI sends trigger levels in slot 0x50.
+// diagnostics builds; the game sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1400,7 +1472,7 @@ pub(crate) fn module() -> HleModule {
         // Titles import it by ordinal only.
         exports: vec![HleExport {
             name: "#1",
-            address: GameInputCreate as *const () as usize,
+            address: crate::fn_addr!(GameInputCreate),
         }],
     }
 }
@@ -1475,8 +1547,7 @@ mod host {
             // SAFETY: plain query.
             scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
             virtual_key: vk,
-            // shortcut: no characters (code point 0); Grand Theft
-            // Auto VI reads scan codes and virtual keys only.
+            // shortcut: no characters (code point 0); the game reads scan codes and virtual keys only.
             ..Default::default()
         }
     }
@@ -1571,6 +1642,36 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn scripted_keys_by_seconds_and_by_title_frames() {
+        use std::time::Duration;
+        let keys = parse_keys("4:Enter, f120:W,f130-140:s,f9-3:A,x:B,2.5:Up,w10-12:D");
+        assert_eq!(
+            keys,
+            [
+                (When::After(Duration::from_secs(4)), 0x0D),
+                (When::Frames(120, 120), b'W'),
+                (When::Frames(130, 140), b'S'),
+                (When::After(Duration::from_secs_f64(2.5)), 0x26),
+                (When::World(10, 12), b'D'),
+            ]
+        );
+        let at = |secs: f64, frame| pressed(&keys, Duration::from_secs_f64(secs), frame, None);
+        let world = |w| pressed(&keys, Duration::ZERO, 0, w);
+        assert_eq!(world(None), [] as [u8; 0]);
+        assert_eq!(world(Some(9)), [] as [u8; 0]);
+        assert_eq!(world(Some(10)), [b'D']);
+        assert_eq!(world(Some(12)), [b'D']);
+        assert_eq!(world(Some(13)), [] as [u8; 0]);
+        assert_eq!(at(4.1, 0), [0x0D]);
+        assert_eq!(at(4.3, 0), [] as [u8; 0]);
+        assert_eq!(at(0.0, 120), [b'W']);
+        assert_eq!(at(0.0, 121), [] as [u8; 0]);
+        assert_eq!(at(0.0, 130), [b'S']);
+        assert_eq!(at(0.0, 140), [b'S']);
+        assert_eq!(at(0.0, 141), [] as [u8; 0]);
+    }
     use std::sync::Arc;
 
     use super::*;

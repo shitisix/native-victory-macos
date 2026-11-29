@@ -419,7 +419,7 @@ fn simple(vtable: &'static LazyLock<Vec<usize>>, iid: [u8; 16]) -> *mut Simple {
 }
 
 macro_rules! methods {
-    ($($f:path),* $(,)?) => { [$($f as *const () as usize),*] };
+    ($($f:path),* $(,)?) => { [$(crate::fn_addr!($f)),*] };
 }
 
 static ENUMERATOR: LazyLock<Vec<usize>> = LazyLock::new(|| {
@@ -495,7 +495,7 @@ pub fn create(class: *const c_void, iid: *const c_void, out: *mut *mut c_void) -
     Some(S_OK)
 }
 
-extern "win64" fn simple_query(
+extern "efiapi" fn simple_query(
     this: *mut Simple,
     iid: *const c_void,
     out: *mut *mut c_void,
@@ -518,14 +518,14 @@ extern "win64" fn simple_query(
     S_OK
 }
 
-extern "win64" fn simple_add_ref(this: *mut Simple) -> u32 {
+extern "efiapi" fn simple_add_ref(this: *mut Simple) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
 /// The object is kept on purpose: a few words, and a title that releases
 /// once too often must not crash us.
-extern "win64" fn simple_release(this: *mut Simple) -> u32 {
+extern "efiapi" fn simple_release(this: *mut Simple) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1) }
 }
@@ -542,7 +542,7 @@ const DATA_FLOW_CAPTURE: u32 = 1;
 const DATA_FLOW_ALL: u32 = 2;
 const DEVICE_STATE_ACTIVE: u32 = 1;
 
-extern "win64" fn enum_endpoints(
+extern "efiapi" fn enum_endpoints(
     _this: *mut Simple,
     flow: u32,
     mask: u32,
@@ -563,7 +563,7 @@ extern "win64" fn enum_endpoints(
     give(out, || simple(vtable, IID_COLLECTION))
 }
 
-extern "win64" fn default_endpoint(
+extern "efiapi" fn default_endpoint(
     _this: *mut Simple,
     flow: u32,
     _role: u32,
@@ -577,7 +577,7 @@ extern "win64" fn default_endpoint(
     give(out, || simple(&DEVICE, IID_DEVICE))
 }
 
-extern "win64" fn get_device(
+extern "efiapi" fn get_device(
     _this: *mut Simple,
     _id: *const u16,
     out: *mut *mut c_void,
@@ -585,15 +585,15 @@ extern "win64" fn get_device(
     give(out, || simple(&DEVICE, IID_DEVICE))
 }
 
-extern "win64" fn register_notification(_this: *mut Simple, _callback: *mut c_void) -> HRESULT {
+extern "efiapi" fn register_notification(_this: *mut Simple, _callback: *mut c_void) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn collection_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
+extern "efiapi" fn collection_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
     put(count, 1)
 }
 
-extern "win64" fn collection_item(
+extern "efiapi" fn collection_item(
     _this: *mut Simple,
     index: u32,
     out: *mut *mut c_void,
@@ -604,11 +604,11 @@ extern "win64" fn collection_item(
     give(out, || simple(&DEVICE, IID_DEVICE))
 }
 
-extern "win64" fn empty_collection_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
+extern "efiapi" fn empty_collection_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
     put(count, 0)
 }
 
-extern "win64" fn empty_collection_item(
+extern "efiapi" fn empty_collection_item(
     _this: *mut Simple,
     _index: u32,
     _out: *mut *mut c_void,
@@ -616,7 +616,7 @@ extern "win64" fn empty_collection_item(
     E_INVALIDARG
 }
 
-extern "win64" fn device_activate(
+extern "efiapi" fn device_activate(
     _this: *mut Simple,
     iid: *const c_void,
     _context: u32,
@@ -643,7 +643,7 @@ extern "win64" fn device_activate(
     put(out, client.cast())
 }
 
-extern "win64" fn device_properties(
+extern "efiapi" fn device_properties(
     _this: *mut Simple,
     _access: u32,
     out: *mut *mut c_void,
@@ -651,24 +651,24 @@ extern "win64" fn device_properties(
     give(out, || simple(&PROPERTIES, IID_PROPERTY_STORE))
 }
 
-extern "win64" fn device_id(_this: *mut Simple, out: *mut *mut u16) -> HRESULT {
+extern "efiapi" fn device_id(_this: *mut Simple, out: *mut *mut u16) -> HRESULT {
     put(out, wide("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000001}"))
 }
 
-extern "win64" fn device_state(_this: *mut Simple, state: *mut u32) -> HRESULT {
+extern "efiapi" fn device_state(_this: *mut Simple, state: *mut u32) -> HRESULT {
     put(state, 1) // DEVICE_STATE_ACTIVE
 }
 
-extern "win64" fn properties_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
+extern "efiapi" fn properties_count(_this: *mut Simple, count: *mut u32) -> HRESULT {
     put(count, 0)
 }
 
-extern "win64" fn properties_at(_this: *mut Simple, _index: u32, _key: *mut u8) -> HRESULT {
+extern "efiapi" fn properties_at(_this: *mut Simple, _index: u32, _key: *mut u8) -> HRESULT {
     E_INVALIDARG
 }
 
 /// A `PROPVARIANT` is 24 bytes: the type at 0, the payload at 8.
-extern "win64" fn properties_value(_this: *mut Simple, key: *const u8, value: *mut u8) -> HRESULT {
+extern "efiapi" fn properties_value(_this: *mut Simple, key: *const u8, value: *mut u8) -> HRESULT {
     if key.is_null() || value.is_null() {
         return E_POINTER;
     }
@@ -692,7 +692,7 @@ extern "win64" fn properties_value(_this: *mut Simple, key: *const u8, value: *m
     S_OK
 }
 
-extern "win64" fn properties_set(
+extern "efiapi" fn properties_set(
     _this: *mut Simple,
     _key: *const u8,
     _value: *const u8,
@@ -700,7 +700,7 @@ extern "win64" fn properties_set(
     E_ACCESSDENIED
 }
 
-extern "win64" fn properties_commit(_this: *mut Simple) -> HRESULT {
+extern "efiapi" fn properties_commit(_this: *mut Simple) -> HRESULT {
     S_OK
 }
 
@@ -778,7 +778,7 @@ static CLOCK: LazyLock<Vec<usize>> = LazyLock::new(|| {
     ])
 });
 
-extern "win64" fn client_query(
+extern "efiapi" fn client_query(
     this: *mut Client,
     iid: *const c_void,
     out: *mut *mut c_void,
@@ -797,12 +797,12 @@ extern "win64" fn client_query(
     put(out, this.cast())
 }
 
-extern "win64" fn client_add_ref(this: *mut Client) -> u32 {
+extern "efiapi" fn client_add_ref(this: *mut Client) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
-extern "win64" fn client_release(this: *mut Client) -> u32 {
+extern "efiapi" fn client_release(this: *mut Client) -> u32 {
     // SAFETY: the title's object.
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
@@ -817,7 +817,7 @@ fn rate_ok(f: &Format) -> bool {
     (8_000..=384_000).contains(&f.rate) && f.channels <= 8
 }
 
-extern "win64" fn client_initialize(
+extern "efiapi" fn client_initialize(
     this: *mut Client,
     mode: u32,
     flags: u32,
@@ -905,28 +905,28 @@ fn shared_of(this: *mut Client) -> Result<Arc<Shared>, HRESULT> {
         .ok_or(AUDCLNT_E_NOT_INITIALIZED)
 }
 
-extern "win64" fn client_buffer_size(this: *mut Client, out: *mut u32) -> HRESULT {
+extern "efiapi" fn client_buffer_size(this: *mut Client, out: *mut u32) -> HRESULT {
     match shared_of(this) {
         Ok(s) => put(out, s.buffer_frames as u32),
         Err(e) => e,
     }
 }
 
-extern "win64" fn client_latency(this: *mut Client, out: *mut i64) -> HRESULT {
+extern "efiapi" fn client_latency(this: *mut Client, out: *mut i64) -> HRESULT {
     match shared_of(this) {
         Ok(s) => put(out, (s.period as i64 * 10_000_000) / i64::from(s.format.rate)),
         Err(e) => e,
     }
 }
 
-extern "win64" fn client_padding(this: *mut Client, out: *mut u32) -> HRESULT {
+extern "efiapi" fn client_padding(this: *mut Client, out: *mut u32) -> HRESULT {
     match shared_of(this) {
         Ok(s) => put(out, s.padding() as u32),
         Err(e) => e,
     }
 }
 
-extern "win64" fn client_format_supported(
+extern "efiapi" fn client_format_supported(
     _this: *mut Client,
     mode: u32,
     wave: *const u8,
@@ -945,11 +945,11 @@ extern "win64" fn client_format_supported(
     }
 }
 
-extern "win64" fn client_mix_format(_this: *mut Client, out: *mut *mut u8) -> HRESULT {
+extern "efiapi" fn client_mix_format(_this: *mut Client, out: *mut *mut u8) -> HRESULT {
     put(out, mix_format())
 }
 
-extern "win64" fn client_period(
+extern "efiapi" fn client_period(
     _this: *mut Client,
     default: *mut i64,
     minimum: *mut i64,
@@ -963,7 +963,7 @@ extern "win64" fn client_period(
     S_OK
 }
 
-extern "win64" fn client_start(this: *mut Client) -> HRESULT {
+extern "efiapi" fn client_start(this: *mut Client) -> HRESULT {
     let s = match shared_of(this) {
         Ok(s) => s,
         Err(e) => return e,
@@ -983,7 +983,7 @@ extern "win64" fn client_start(this: *mut Client) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn client_stop(this: *mut Client) -> HRESULT {
+extern "efiapi" fn client_stop(this: *mut Client) -> HRESULT {
     match shared_of(this) {
         Ok(s) => {
             lock(&s.state).running = false;
@@ -993,7 +993,7 @@ extern "win64" fn client_stop(this: *mut Client) -> HRESULT {
     }
 }
 
-extern "win64" fn client_reset(this: *mut Client) -> HRESULT {
+extern "efiapi" fn client_reset(this: *mut Client) -> HRESULT {
     let s = match shared_of(this) {
         Ok(s) => s,
         Err(e) => return e,
@@ -1010,7 +1010,7 @@ extern "win64" fn client_reset(this: *mut Client) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn client_set_event(this: *mut Client, event: usize) -> HRESULT {
+extern "efiapi" fn client_set_event(this: *mut Client, event: usize) -> HRESULT {
     // SAFETY: the title's object.
     let active = lock(&unsafe { &*this }.active);
     let Some(active) = active.as_ref() else {
@@ -1023,7 +1023,7 @@ extern "win64" fn client_set_event(this: *mut Client, event: usize) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn client_service(
+extern "efiapi" fn client_service(
     this: *mut Client,
     iid: *const c_void,
     out: *mut *mut c_void,
@@ -1049,15 +1049,15 @@ extern "win64" fn client_service(
     put(out, sub.cast())
 }
 
-extern "win64" fn client_offload(_this: *mut Client, out: *mut i32) -> HRESULT {
+extern "efiapi" fn client_offload(_this: *mut Client, out: *mut i32) -> HRESULT {
     put(out, 0)
 }
 
-extern "win64" fn client_set_properties(_this: *mut Client, _properties: *const c_void) -> HRESULT {
+extern "efiapi" fn client_set_properties(_this: *mut Client, _properties: *const c_void) -> HRESULT {
     S_OK
 }
 
-extern "win64" fn client_buffer_limits(
+extern "efiapi" fn client_buffer_limits(
     _this: *mut Client,
     _wave: *const u8,
     _event: i32,
@@ -1067,7 +1067,7 @@ extern "win64" fn client_buffer_limits(
     E_NOTIMPL
 }
 
-extern "win64" fn client_engine_period(
+extern "efiapi" fn client_engine_period(
     _this: *mut Client,
     _wave: *const u8,
     default: *mut u32,
@@ -1083,7 +1083,7 @@ extern "win64" fn client_engine_period(
     put(fundamental, 480)
 }
 
-extern "win64" fn client_current_period(
+extern "efiapi" fn client_current_period(
     _this: *mut Client,
     wave: *mut *mut u8,
     period: *mut u32,
@@ -1095,7 +1095,7 @@ extern "win64" fn client_current_period(
     put(period, MIX_RATE / 100)
 }
 
-extern "win64" fn client_initialize_shared(_this: *mut Client) -> HRESULT {
+extern "efiapi" fn client_initialize_shared(_this: *mut Client) -> HRESULT {
     warn_once("IAudioClient3::InitializeSharedAudioStream is not implemented".into());
     E_NOTIMPL
 }
@@ -1110,7 +1110,7 @@ struct Sub {
     shared: Arc<Shared>,
 }
 
-extern "win64" fn sub_query(this: *mut Sub, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+extern "efiapi" fn sub_query(this: *mut Sub, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
     let iid = read_guid(iid);
     // SAFETY: the title's object.
     let me = unsafe { &*this };
@@ -1126,12 +1126,12 @@ extern "win64" fn sub_query(this: *mut Sub, iid: *const c_void, out: *mut *mut c
     put(out, this.cast())
 }
 
-extern "win64" fn sub_add_ref(this: *mut Sub) -> u32 {
+extern "efiapi" fn sub_add_ref(this: *mut Sub) -> u32 {
     // SAFETY: the title's object.
     unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
 }
 
-extern "win64" fn sub_release(this: *mut Sub) -> u32 {
+extern "efiapi" fn sub_release(this: *mut Sub) -> u32 {
     // SAFETY: the title's object.
     let left = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) } - 1;
     if left == 0 {
@@ -1141,7 +1141,7 @@ extern "win64" fn sub_release(this: *mut Sub) -> u32 {
     left
 }
 
-extern "win64" fn render_get_buffer(this: *mut Sub, frames: u32, out: *mut *mut u8) -> HRESULT {
+extern "efiapi" fn render_get_buffer(this: *mut Sub, frames: u32, out: *mut *mut u8) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -1152,17 +1152,17 @@ extern "win64" fn render_get_buffer(this: *mut Sub, frames: u32, out: *mut *mut 
     }
 }
 
-extern "win64" fn render_release_buffer(this: *mut Sub, frames: u32, flags: u32) -> HRESULT {
+extern "efiapi" fn render_release_buffer(this: *mut Sub, frames: u32, flags: u32) -> HRESULT {
     // SAFETY: the title's object.
     unsafe { &*this }.shared.release(frames as usize, flags)
 }
 
-extern "win64" fn clock_frequency(this: *mut Sub, out: *mut u64) -> HRESULT {
+extern "efiapi" fn clock_frequency(this: *mut Sub, out: *mut u64) -> HRESULT {
     // SAFETY: the title's object.
     put(out, u64::from(unsafe { &*this }.shared.format.rate))
 }
 
-extern "win64" fn clock_position(this: *mut Sub, position: *mut u64, qpc: *mut u64) -> HRESULT {
+extern "efiapi" fn clock_position(this: *mut Sub, position: *mut u64, qpc: *mut u64) -> HRESULT {
     if position.is_null() {
         return E_POINTER;
     }
@@ -1176,7 +1176,7 @@ extern "win64" fn clock_position(this: *mut Sub, position: *mut u64, qpc: *mut u
     put(position, played)
 }
 
-extern "win64" fn clock_characteristics(_this: *mut Sub, out: *mut u32) -> HRESULT {
+extern "efiapi" fn clock_characteristics(_this: *mut Sub, out: *mut u32) -> HRESULT {
     put(out, 1) // AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ
 }
 
@@ -1338,7 +1338,7 @@ mod tests {
         // SAFETY: `col` is a `Simple` whose vtable is `COLLECTION`.
         let vt = unsafe { (*(col as *const Simple)).vtable };
         // SAFETY: slot 3 of `COLLECTION` is `collection_count`.
-        let get_count: extern "win64" fn(*mut Simple, *mut u32) -> HRESULT =
+        let get_count: extern "efiapi" fn(*mut Simple, *mut u32) -> HRESULT =
             unsafe { std::mem::transmute(*vt.add(3)) };
         assert_eq!(get_count(col.cast(), &mut count), S_OK);
         assert_eq!(count, 1);
@@ -1350,10 +1350,10 @@ mod tests {
             // SAFETY: `empty` is a `Simple` whose vtable is `EMPTY_COLLECTION`.
             let vt = unsafe { (*(empty as *const Simple)).vtable };
             // SAFETY: slot 3 of `EMPTY_COLLECTION` is `empty_collection_count`.
-            let get_count: extern "win64" fn(*mut Simple, *mut u32) -> HRESULT =
+            let get_count: extern "efiapi" fn(*mut Simple, *mut u32) -> HRESULT =
                 unsafe { std::mem::transmute(*vt.add(3)) };
             // SAFETY: slot 4 of `EMPTY_COLLECTION` is `empty_collection_item`.
-            let get_item: extern "win64" fn(*mut Simple, u32, *mut *mut c_void) -> HRESULT =
+            let get_item: extern "efiapi" fn(*mut Simple, u32, *mut *mut c_void) -> HRESULT =
                 unsafe { std::mem::transmute(*vt.add(4)) };
             let mut n = 99u32;
             let mut dev = std::ptr::null_mut();

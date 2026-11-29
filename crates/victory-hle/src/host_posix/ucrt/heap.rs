@@ -30,19 +30,37 @@ pub extern "system" fn calloc(count: usize, size: usize) -> *mut c_void {
     checked(unsafe { libc::calloc(count, size) })
 }
 
+/// For `VICTORY_WRITE_LEDGER`: the block at `p` is freed or moved (its size, as malloc knows it).
+fn note_block(who: u32, p: *mut c_void) {
+    #[cfg(target_os = "macos")]
+    if !p.is_null() && victory_core::crash::hle::on() {
+        unsafe extern "C" {
+            fn malloc_size(ptr: *const c_void) -> usize;
+        }
+        // SAFETY: only looks the pointer up in the allocator's tables.
+        let n = unsafe { malloc_size(p) };
+        victory_core::crash::hle::wrote(who, p as u64, n.max(1) as u64);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (who, p);
+}
+
 pub extern "system" fn realloc(p: *mut c_void, size: usize) -> *mut c_void {
     if size == 0 && !p.is_null() {
         // The CRT frees on a zero size and returns null.
+        note_block(victory_core::crash::hle::FREE, p);
         // SAFETY: the title's own allocation.
         unsafe { libc::free(p) };
         return std::ptr::null_mut();
     }
+    note_block(victory_core::crash::hle::REALLOC_OLD, p);
     // SAFETY: null or the title's own allocation.
     checked(unsafe { libc::realloc(p, size.max(1)) })
 }
 
 pub extern "system" fn free(p: *mut c_void) {
     if !p.is_null() {
+        note_block(victory_core::crash::hle::FREE, p);
         // SAFETY: the title's own allocation.
         unsafe { libc::free(p) };
     }

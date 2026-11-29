@@ -362,6 +362,7 @@ pub extern "system" fn ReadFile(
             }
         }
     }
+    victory_core::crash::hle::wrote(victory_core::crash::hle::READ_FILE, buffer as u64, done as u64);
     if !read.is_null() {
         // SAFETY: the title's out-pointer.
         unsafe { read.write(done as u32) };
@@ -937,7 +938,7 @@ pub(super) fn lookup(name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };

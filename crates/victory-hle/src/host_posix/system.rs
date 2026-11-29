@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use victory_gpu::clock;
-use victory_loader::native::{self, seh, teb};
+use victory_loader::native::{seh, teb};
 use victory_platform::mem::{self, Protect};
 use victory_platform::sync::{Event, Semaphore};
 use victory_platform::thread;
@@ -789,7 +789,7 @@ pub extern "system" fn GetTimeFormatEx(
 // System information.
 
 fn cpus() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    victory_platform::cpu::parallelism().map_or(1, |n| n as u32)
 }
 
 pub extern "system" fn GetNativeSystemInfo(out: *mut u8) {
@@ -870,11 +870,11 @@ pub extern "system" fn GetLogicalProcessorInformation(out: *mut u8, length: *mut
 }
 
 pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
-    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX2, RDRAND: the console's CPU has them.
+    // SSE and later, RDTSC, NX, cmpxchg16b, XSAVE, AVX, AVX2, RDRAND: the console's CPU has them.
     // Not `__fastfail` (23): a failure then goes through `abort`, which we log.
     i32::from(matches!(
         feature,
-        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38
+        6 | 8 | 10 | 12 | 13 | 14 | 17 | 28 | 36 | 37 | 38 | 39 | 40
     ))
 }
 
@@ -1264,6 +1264,32 @@ impl MutexObject {
         true
     }
 
+    /// The address of the lock `hold_free` takes (for lock ordering).
+    pub(crate) fn lock_addr(&self) -> usize {
+        &self.free as *const Semaphore as usize
+    }
+
+    /// Whether the caller owns it (a wait on it then succeeds at once).
+    pub(crate) fn owned_by_caller(&self) -> bool {
+        self.owner.load(Ordering::Acquire) == thread::current_id()
+    }
+
+    /// Holds its free-flag still (for a wait-all); see `Waitable::hold`.
+    pub(crate) fn hold_free(&self) -> victory_platform::sync::SemaphoreHold<'_> {
+        self.free.hold()
+    }
+
+    /// Records the caller as the owner after its `hold_free` take.
+    pub(crate) fn took_free(&self) {
+        self.owner.store(thread::current_id(), Ordering::Release);
+        self.count.store(1, Ordering::Relaxed);
+    }
+
+    /// The owner takes it once more.
+    pub(crate) fn reenter(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// One release by the owner; false if the caller is not.
     pub(crate) fn release(&self) -> bool {
         if self.owner.load(Ordering::Acquire) != thread::current_id() {
@@ -1546,7 +1572,7 @@ pub extern "system" fn InitOnceExecuteOnce(
     let mut result: *mut c_void = std::ptr::null_mut();
     // SAFETY: the title's own init routine, `BOOL (INIT_ONCE *, PVOID, PVOID *)`.
     let ok = unsafe {
-        native::call_win64(
+        crate::title::call_win64(
             init,
             &[once as u64, parameter as u64, &raw mut result as u64],
         )
@@ -1712,7 +1738,7 @@ impl PoolObject {
                     drop(state);
                     // SAFETY: the title's TP_WORK_CALLBACK or TP_TIMER_CALLBACK.
                     unsafe {
-                        native::call_win64(
+                        crate::title::call_win64(
                             self.callback,
                             &[
                                 &raw const INSTANCE as u64,
@@ -2356,7 +2382,7 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };
@@ -2532,6 +2558,18 @@ pub(super) fn lookup(dll: &str, name: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_consoles_cpu_has_avx_and_avx2() {
+        use super::IsProcessorFeaturePresent as present;
+        // PF_AVX_INSTRUCTIONS_AVAILABLE, PF_AVX2_INSTRUCTIONS_AVAILABLE, with the SSE levels they build on.
+        for feature in [6, 10, 13, 36, 37, 38, 39, 40] {
+            assert_eq!(present(feature), 1, "feature {feature}");
+        }
+        // AVX-512 (41) and the ARM codes are not.
+        assert_eq!(present(41), 0);
+        assert_eq!(present(29), 0);
+    }
+
     use super::*;
 
     /// What `amd_fidelityfx_upscaler_xbox.dll` imports by these names resolves (#123's run).
@@ -2814,6 +2852,8 @@ mod tests {
 
     const ONE_HOUR_DUE: i64 = -3600 * TICKS_PER_SECOND as i64;
 
+    // The title's callbacks through the x86 bridge's host stubs; the arm64 host needs a loaded runtime.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn disarming_a_threadpool_timer_does_not_wait_for_its_deadline() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -2822,7 +2862,7 @@ mod tests {
         }
 
         let (done, result) = std::sync::mpsc::channel();
-        let callback = native::host_callbacks(&[(count as *const () as usize, false)]).unwrap()[0];
+        let callback = victory_loader::native::host_callbacks(&[(count as *const () as usize, false)]).unwrap()[0];
         std::thread::spawn(move || {
             let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
             SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
@@ -2835,13 +2875,15 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
     }
 
+    // The title's callbacks through the x86 bridge's host stubs; the arm64 host needs a loaded runtime.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn canceling_a_queued_timer_callback_preserves_the_armed_deadline() {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             extern "C" fn unused(_instance: usize, _context: usize, _timer: usize) {}
             let callback =
-                native::host_callbacks(&[(unused as *const () as usize, false)]).unwrap()[0];
+                victory_loader::native::host_callbacks(&[(unused as *const () as usize, false)]).unwrap()[0];
             let timer = CreateThreadpoolTimer(callback, 0, std::ptr::null());
             SetThreadpoolTimer(timer, &ONE_HOUR_DUE, 0, 0);
             WaitForThreadpoolTimerCallbacks(timer, 0);
@@ -2865,6 +2907,8 @@ mod tests {
         result.recv_timeout(Duration::from_millis(750)).unwrap();
     }
 
+    // The title's callbacks through the x86 bridge's host stubs; the arm64 host needs a loaded runtime.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_threadpool_timer_waits_for_a_running_callback_after_rearm() {
         use std::sync::mpsc::{self, RecvTimeoutError};
@@ -2880,7 +2924,7 @@ mod tests {
             let _ = lock(&gate.release).recv();
         }
 
-        let callback = native::host_callbacks(&[(block as *const () as usize, false)]).unwrap()[0];
+        let callback = victory_loader::native::host_callbacks(&[(block as *const () as usize, false)]).unwrap()[0];
         for cancel in [0, 1] {
             let (entered, started) = mpsc::channel();
             let (release, resume) = mpsc::channel();

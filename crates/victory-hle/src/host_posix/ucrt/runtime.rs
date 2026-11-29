@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::{EINVAL, Shared, errno, errno_ptr, exports, leak_cstr, leak_wstr, libc, set_errno};
-use victory_loader::native::call_win64;
+use crate::title::call_win64;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -909,6 +909,8 @@ extern "system" fn _onexit_atexit(f: usize) -> i32 {
 mod tests {
     use super::*;
 
+    // Rosetta host only: an x86-64 thread entry that leaves through the bridge frame.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn endthreadex_exits_the_guest_thread_with_its_code() {
         use crate::host_posix::{
@@ -916,7 +918,7 @@ mod tests {
         };
 
         #[unsafe(naked)]
-        extern "win64" fn start(_end: usize) -> u32 {
+        extern "efiapi" fn start(_end: usize) -> u32 {
             core::arch::naked_asm!(
                 "sub rsp, 40",
                 "mov rax, rcx",

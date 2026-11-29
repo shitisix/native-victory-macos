@@ -11,7 +11,7 @@ use super::runtime::bad_param;
 use super::{
     Ch, EINVAL, ERANGE, STRUNCATE, TRUNCATE, exports, leak_cstr, leak_wstr, libc, set_errno, units,
 };
-use victory_loader::native::call_win64;
+use crate::title::call_win64;
 
 // memory
 
@@ -21,6 +21,7 @@ pub extern "system" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8
     }
     // SAFETY: the title's buffers; they do not overlap by contract.
     unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+    victory_core::crash::hle::wrote(victory_core::crash::hle::MEMCPY, dst as u64, n as u64);
     dst
 }
 
@@ -30,6 +31,7 @@ pub extern "system" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u
     }
     // SAFETY: the title's buffers.
     unsafe { std::ptr::copy(src, dst, n) };
+    victory_core::crash::hle::wrote(victory_core::crash::hle::MEMMOVE, dst as u64, n as u64);
     dst
 }
 
@@ -39,6 +41,7 @@ pub extern "system" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     }
     // SAFETY: the title's buffer.
     unsafe { dst.write_bytes(c as u8, n) };
+    victory_core::crash::hle::wrote(victory_core::crash::hle::MEMSET, dst as u64, n as u64);
     dst
 }
 

@@ -36,7 +36,7 @@ use windows_sys::core::BOOL;
 use super::xmem_posix::{BOOL, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, find_export};
 #[cfg(not(windows))]
 pub use super::xmem_posix::{BasicInformation, XMemVirtualAlloc, XMemVirtualQuery};
-#[cfg(all(not(windows), target_arch = "x86_64"))]
+#[cfg(not(windows))]
 pub(crate) use super::xmem_posix::forget_physical;
 
 use crate::{HleModule, hle_export};
@@ -83,13 +83,15 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
 /// from the field at bit 12, or 40 bits without one: the console keeps
-/// title memory there, and its ray-tracing structures must be (Grand Theft
-/// Auto VI's BVH builder refuses one above; the title asks for its GPU heap
+/// title memory there, and its ray-tracing structures must be (the game's BVH builder refuses one above; the title asks for its GPU heap
 /// with no field). Decision 0001.
 pub(super) fn address_range(flags: u64) -> (usize, usize) {
     let bits = match (flags & ADDRESS_32BIT, flags >> 12 & 7) {
         (0, 0) => 40,
         (0, field) => 47 - field,
+        // An arm64 macOS process cannot map below 4 GiB (its `__PAGEZERO` is that size and the kernel insists): the
+        // request is served from above, and a title that keeps the address in 32 bits fails where it truncates it.
+        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => return (1 << 32, (1 << 40) - 1),
         _ => return (0, u32::MAX as usize),
     };
     (1 << 32, (1 << bits) - 1)
@@ -120,7 +122,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // A reservation of 64 KiB pages takes physical pages later
     // (`XMemMapPhysicalPages`); on the host only a placeholder can.
     // shortcut: committing part of such a reservation later would fail
-    // (Grand Theft Auto VI's 23 calls never do); replace that part of the
+    // (the game's 23 calls never do); replace that part of the
     // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
@@ -205,7 +207,7 @@ pub struct BasicInformation {
 }
 
 // shortcut: every committed page reports graphics memory and no tag, since
-// all of it is GPU-reachable here (Grand Theft Auto VI's BVH builder, the
+// all of it is GPU-reachable here (the game's BVH builder, the
 // only caller, wants graphics memory); remember the flags of
 // `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
 #[cfg(windows)]
@@ -248,7 +250,7 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
 }
 
 /// The allocation and free routines the title's exe exports as
-/// `__XMemAllocationHooks__` (Grand Theft Auto VI does): `XMemAlloc` and
+/// `__XMemAllocationHooks__` (the game does): `XMemAlloc` and
 /// `XMemFree` call them, for the title's own calls and its middleware's;
 /// the `…Default` exports do not.
 fn hooks() -> [usize; 2] {
@@ -321,12 +323,25 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    if graphics_in_pools(attributes) {
+        // A whole pool-backed reservation, as for 32-bit memory: the GPU reaches only pool
+        // memory, and a command naming host-heap memory is dropped (`dropped_unmapped`).
+        let p = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            size,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        trace_default_alloc(size, attributes, p as usize, true);
+        return p;
+    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
-    // (Grand Theft Auto VI uses its GPU heap). Sub-allocate from a
+    // (the game uses its GPU heap). Sub-allocate from a
     // reservation below 2^40 if one does.
     // SAFETY: the layout has a non-zero size.
     let block = unsafe { alloc(layout) };
@@ -341,7 +356,44 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        trace_default_alloc(size, attributes, user as usize, false);
         user.cast()
+    }
+}
+
+/// The allocator id of `XMemAlloc` attributes (bits 16 to 23).
+fn allocator_id(attributes: u64) -> u64 {
+    attributes >> 16 & 0xff
+}
+
+/// Whether [`XMemAllocDefault`] gives this allocation a pool-backed reservation instead of
+/// host-heap memory: graphics memory (the allocator id the device uses for committed resources,
+/// `victory_gpu::resource::resource_attributes`, 128) unless `VICTORY_XMEM_GPU_POOLS=0`.
+/// guess: ids 128 and up are the system's graphics allocators; a game id never reaches the GPU
+/// through this path (not seen).
+fn graphics_in_pools(attributes: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_XMEM_GPU_POOLS").map_or(true, |v| v.trim() != "0"))
+        && attributes & ALLOC_32BIT == 0
+        && allocator_id(attributes) >= 128
+}
+
+/// `VICTORY_TRACE_UNMAPPED=1`: the first 300 allocations [`XMemAllocDefault`] makes outside the
+/// 32-bit path (size, attributes, address, whether pool-backed).
+fn trace_default_alloc(size: usize, attributes: u64, at: usize, pooled: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_UNMAPPED").is_some_and(|v| v != "0"))
+        && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300
+    {
+        tracing::warn!(
+            size,
+            attributes = format_args!("{attributes:#x}"),
+            allocator = allocator_id(attributes),
+            at = format_args!("{at:#x}"),
+            pooled,
+            "XMemAllocDefault (VICTORY_TRACE_UNMAPPED)"
+        );
     }
 }
 
@@ -353,7 +405,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
-        if attributes & ALLOC_32BIT != 0 {
+        if attributes & ALLOC_32BIT != 0 || graphics_in_pools(attributes) {
             #[cfg(windows)]
             VirtualFree(address, 0, MEM_RELEASE);
             #[cfg(not(windows))]
@@ -552,7 +604,8 @@ mod tests {
         let p = XMemAlloc(4096, ALLOC_32BIT);
         // A macOS host reaches the low 4 GiB only if its executable is linked
         // without the 4 GiB `__PAGEZERO` (`-pagezero_size`), which tests are not.
-        if cfg!(windows) || !p.is_null() {
+        // (an arm64 macOS process cannot reach it at all: the request is served from above 4 GiB)
+        if cfg!(windows) || (!p.is_null() && (p as usize) < 1 << 32) {
             assert!(!p.is_null() && (p as usize) < 1 << 32);
             XMemFree(p, ALLOC_32BIT);
         }

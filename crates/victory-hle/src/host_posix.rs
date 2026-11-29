@@ -30,6 +30,8 @@ pub(crate) mod fake_dll;
 pub(crate) mod files;
 mod mf;
 mod mixer;
+#[cfg(target_arch = "aarch64")]
+mod unwinding;
 mod sync;
 mod system;
 pub(crate) mod ucrt;
@@ -114,6 +116,7 @@ pub extern "system" fn GetTickCount() -> u32 {
 }
 
 pub extern "system" fn Sleep(ms: u32) {
+    let _s = victory_platform::frame::Span::new(victory_platform::frame::Col::TitleSleep);
     thread::sleep(Duration::from_millis(u64::from(ms)));
 }
 
@@ -242,7 +245,6 @@ pub extern "system" fn VirtualAlloc(
         return std::ptr::null_mut();
     };
     let _call = enter("VirtualAlloc");
-    let page = mem::page_size();
     let at = address as usize;
     // A commit with no address reserves too, as on Windows.
     let result = if kind & MEM_RESERVE != 0 || at == 0 {
@@ -265,16 +267,18 @@ pub extern "system" fn VirtualAlloc(
             Ok(p)
         })
     } else if kind & MEM_COMMIT != 0 && at != 0 {
-        let start = at & !(page - 1);
+        // The title's pages are 4 KiB; the result is the first of them, as on Windows (it used to
+        // be the host page's start, up to 12 KiB lower on arm64, and the title wrote there).
+        let start = at & !(TITLE_PAGE - 1);
         let Some(end) = at
             .checked_add(size)
-            .and_then(|e| e.checked_next_multiple_of(page))
+            .and_then(|e| e.checked_next_multiple_of(TITLE_PAGE))
         else {
             set_error(ERROR_NOT_ENOUGH_MEMORY);
             return std::ptr::null_mut();
         };
         // SAFETY: the title commits inside a reservation of its own.
-        unsafe { mem::commit(start as *mut u8, end - start, prot) }.map(|()| start as *mut u8)
+        unsafe { commit_title_pages(start, end, prot) }.map(|()| start as *mut u8)
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -310,6 +314,7 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             set_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
+        victory_core::crash::hle::wrote(victory_core::crash::hle::VIRTUAL_FREE, address as u64, len as u64);
         // The physical-page views in it go first (`XMemVirtualAlloc`'s pool backing, views
         // `XMemMapPhysicalPages` put there), as `XMemFreeDefault`'s release does.
         crate::modules::xmem::forget_physical(address as usize, len);
@@ -326,11 +331,11 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             set_error(ERROR_INVALID_ADDRESS);
             return 0;
         };
-        let page = mem::page_size();
-        let start = at & !(page - 1);
+        // The title's pages are 4 KiB (`GetSystemInfo`); the host's may be larger (16 KiB on arm64).
+        let start = at & !(TITLE_PAGE - 1);
         let end = match size {
             0 => base + len,
-            _ => at.saturating_add(size).next_multiple_of(page),
+            _ => at.saturating_add(size).next_multiple_of(TITLE_PAGE),
         };
         if region_of(start, end - start).is_err() {
             set_error(ERROR_INVALID_ADDRESS);
@@ -340,13 +345,96 @@ pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32)
             let range = region_held("decommitted range", (start, end - start), base);
             xmem_physical::freeing("VirtualFree(MEM_DECOMMIT) over views", &range);
         }
+        // Only whole host pages are decommitted; the title pages that share a host page with
+        // memory the title keeps are zeroed instead (what a decommit and a later commit give).
+        let (inner, edges) = host_pages_within(start, end);
+        note_subpage("VirtualFree(MEM_DECOMMIT)", start, end, &edges);
+        for (a, b) in edges {
+            // SAFETY: committed memory of the title's own region (it decommits it): zeroing is
+            // what it would read after a commit.
+            if mem::query(a).is_some_and(|r| r.protect.0 & 2 != 0) {
+                unsafe { std::ptr::write_bytes(a as *mut u8, 0, b - a) };
+            }
+        }
         // Physical-page views there stay, zeroed.
-        xmem_physical::decommit(start, end - start)
+        match inner {
+            Some((a, b)) => xmem_physical::decommit(a, b - a),
+            None => true,
+        }
     } else {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
     i32::from(ok)
+}
+
+/// The page size the title is told (`GetSystemInfo`) and works in.
+const TITLE_PAGE: usize = 0x1000;
+
+/// `[start, end)` (title pages) as the whole host pages inside it, if any, and the title-page
+/// ranges at its ends that share a host page with memory outside it (none when the host's
+/// pages are the title's size, as under Rosetta).
+fn host_pages_within(start: usize, end: usize) -> (Option<(usize, usize)>, Vec<(usize, usize)>) {
+    let page = mem::page_size();
+    let (a, b) = (start.next_multiple_of(page), end & !(page - 1));
+    if a >= b {
+        // No whole host page: the range lies in one host page, or across the border of two.
+        let mid = (start & !(page - 1)) + page;
+        let edges = if start < mid && mid < end { vec![(start, mid), (mid, end)] } else { vec![(start, end)] };
+        // A range that fills its host pages exactly is whole after all.
+        if start % page == 0 && end % page == 0 {
+            return (Some((start, end)), vec![]);
+        }
+        return (None, edges);
+    }
+    let mut edges = vec![];
+    if start < a {
+        edges.push((start, a));
+    }
+    if b < end {
+        edges.push((b, end));
+    }
+    (Some((a, b)), edges)
+}
+
+/// Commits the title pages `[start, end)` (4 KiB aligned) with `prot`: whole host pages get it; a
+/// host page (16 KiB on arm64) shared with title pages outside the range gets the union of its
+/// protection and `prot`, since taking access from it would fault the title's own memory.
+///
+/// # Safety
+/// The range lies in a reservation of the title's.
+pub(crate) unsafe fn commit_title_pages(start: usize, end: usize, prot: Protect) -> std::io::Result<()> {
+    let page = mem::page_size();
+    let (inner, edges) = host_pages_within(start, end);
+    note_subpage("commit", start, end, &edges);
+    let mut done = Ok(());
+    if let Some((a, b)) = inner {
+        // SAFETY: forwarded.
+        done = unsafe { mem::commit(a as *mut u8, b - a, prot) };
+    }
+    for (a, _) in edges {
+        let host = a & !(page - 1);
+        let old = mem::query(host).map_or(Protect::NO_ACCESS, |r| r.protect);
+        // SAFETY: forwarded; only access is added.
+        if let Err(e) = unsafe { mem::commit(host as *mut u8, page, Protect(old.0 | prot.0)) } {
+            done = Err(e);
+        }
+    }
+    done
+}
+
+/// `VICTORY_TRACE_SUBPAGE=1`: logs the first 64 title page operations that do not cover whole
+/// host pages (16 KiB on arm64); counted always.
+fn note_subpage(what: &str, start: usize, end: usize, edges: &[(usize, usize)]) {
+    if edges.is_empty() {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_TRACE_SUBPAGE").is_ok_and(|v| v == "1"));
+    if (*ON && n <= 64) || n.is_power_of_two() {
+        tracing::info!(n, at = format_args!("{start:#x}"), len = format_args!("{:#x}", end - start), "{what} inside a host page: only whole host pages changed");
+    }
 }
 
 pub extern "system" fn VirtualProtect(
@@ -359,19 +447,41 @@ pub extern "system" fn VirtualProtect(
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let page = mem::page_size();
     let at = address as usize;
-    let start = at & !(page - 1);
+    let start = at & !(TITLE_PAGE - 1);
     let Some(end) = at
         .checked_add(size)
-        .and_then(|e| e.checked_next_multiple_of(page))
+        .and_then(|e| e.checked_next_multiple_of(TITLE_PAGE))
     else {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let len = end - start;
-    // SAFETY: the title protects its own memory.
-    match unsafe { mem::protect(start as *mut u8, len, prot) } {
+    // A host page (16 KiB on arm64) that holds title pages outside the range keeps its
+    // protection unless the change only adds access: taking access from it would fault the
+    // title's own neighbouring memory.
+    let (inner, edges) = host_pages_within(start, end);
+    note_subpage("VirtualProtect", start, end, &edges);
+    let adds_access = |old: Protect| prot.0 & old.0 == old.0;
+    let mut result = Ok(mem::query(start).map_or(Protect::NO_ACCESS, |r| r.protect));
+    for (a, _) in &edges {
+        let page = mem::page_size();
+        let host = a & !(page - 1);
+        if let Some(old) = mem::query(host).map(|r| r.protect)
+            && adds_access(old)
+        {
+            // SAFETY: the title's own memory, given at least the access it had.
+            if let Err(e) = unsafe { mem::protect(host as *mut u8, page, prot) } {
+                result = Err(e);
+            }
+        }
+    }
+    if let Some((a, b)) = inner {
+        // SAFETY: the title protects its own memory.
+        if let Err(e) = unsafe { mem::protect(a as *mut u8, b - a, prot) } {
+            result = Err(e);
+        }
+    }
+    match result {
         Ok(previous) => {
             if !old.is_null() {
                 // SAFETY: the title passes a valid pointer or null.
@@ -471,6 +581,15 @@ struct ThreadState {
 static HANDLES: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(Default::default);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
+/// The title return addresses on the calling thread's stack (image offsets), for the handle traces.
+/// On the arm64 host the lifted code keeps no x86 frames to walk: nothing.
+fn caller_chain() -> Vec<usize> {
+    #[cfg(target_arch = "x86_64")]
+    return native::dump::caller_chain();
+    #[cfg(not(target_arch = "x86_64"))]
+    Vec::new()
+}
+
 fn new_handle(object: Object) -> *mut c_void {
     let handle = (NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize) << 2;
     if std::env::var_os("VICTORY_TRACE_HANDLES").is_some() {
@@ -480,7 +599,7 @@ fn new_handle(object: Object) -> *mut c_void {
             Object::Thread(_) => "thread",
             _ => "other",
         };
-        let chain = native::dump::caller_chain();
+        let chain = caller_chain();
         if matches!(object, Object::Semaphore(_)) {
             lock(&LEDGER).insert(handle, (chain.iter().take(4).copied().collect(), 0, 0));
             static START: std::sync::Once = std::sync::Once::new();
@@ -530,6 +649,7 @@ pub extern "system" fn SetEvent(handle: *mut c_void) -> i32 {
     };
     e.set();
     sync::signalled();
+    victory_platform::frame::chain::signalled(handle as u64);
     1
 }
 
@@ -589,6 +709,7 @@ pub extern "system" fn ReleaseSemaphore(
     match s.release(count as u32) {
         Some(before) => {
             sync::signalled();
+            victory_platform::frame::chain::signalled(handle as u64);
             if !previous.is_null() {
                 // SAFETY: the title passes a valid pointer or null.
                 unsafe { previous.write(before as i32) };
@@ -636,21 +757,51 @@ impl Waitable {
     fn try_take(&self) -> bool {
         self.wait(Some(Duration::ZERO))
     }
+}
 
-    /// Undoes a take (a wait-all that could not take every object). A
-    /// manual-reset event was not changed by it, and setting it again is
-    /// a no-op.
-    fn give_back(&self) {
-        match self {
-            Waitable::Event(e) => e.set(),
-            Waitable::Semaphore(s) => {
-                s.release(1);
-            }
-            Waitable::Mutex(m) => {
-                m.release();
-            }
-        }
+/// Events the GPU host has set for a fence (`SetEventOnCompletion`), noted under
+/// `VICTORY_PROFILE_CALLS` or `VICTORY_PROFILE` so that waits on them are told apart from other events.
+static FENCE_EVENTS: LazyLock<Mutex<std::collections::HashSet<usize>>> = LazyLock::new(Default::default);
+
+pub(crate) fn fence_event(handle: usize) {
+    if victory_platform::profile::enabled() || victory_platform::frame::enabled() {
+        lock(&FENCE_EVENTS).insert(handle);
     }
+}
+
+/// `VICTORY_PROFILE_CALLS=1`: a wait's time by the kind of object waited on, as the sections
+/// `wait.fence_event` (an event the GPU host set for a fence before), `wait.event`, `wait.thread`,
+/// `wait.semaphore`, `wait.mutex`, `wait.timer` and `wait.multiple` (`WaitForMultipleObjects`).
+fn profile_wait(handle: Option<usize>, d: Duration) {
+    let kind = handle.map(|h| match lock(&HANDLES).get(&h) {
+        Some(Object::Event(_)) if lock(&FENCE_EVENTS).contains(&h) => 0,
+        Some(Object::Event(_)) => 1,
+        Some(Object::Thread(_)) => 2,
+        Some(Object::Semaphore(_)) => 3,
+        Some(Object::Mutex(_)) => 4,
+        Some(Object::Timer(_)) => 5,
+        _ => 1,
+    });
+    match kind {
+        Some(0) => victory_platform::section_duration!("wait.fence_event", d),
+        Some(1) => victory_platform::section_duration!("wait.event", d),
+        Some(2) => victory_platform::section_duration!("wait.thread", d),
+        Some(3) => victory_platform::section_duration!("wait.semaphore", d),
+        Some(4) => victory_platform::section_duration!("wait.mutex", d),
+        Some(_) => victory_platform::section_duration!("wait.timer", d),
+        None => victory_platform::section_duration!("wait.multiple", d),
+    }
+}
+
+/// `VICTORY_PROFILE=1`: the wait as a span of the title's waits on the GPU (an event a fence
+/// sets) or on its own threads (every other object).
+fn frame_wait(handle: Option<usize>) -> victory_platform::frame::Span {
+    use victory_platform::frame::{Col, Span};
+    if !victory_platform::frame::enabled() {
+        return Span::none();
+    }
+    let gpu = handle.is_some_and(|h| lock(&FENCE_EVENTS).contains(&h));
+    Span::wait(if gpu { Col::GpuWait } else { Col::TitleWait }, handle.unwrap_or(0) as u64)
 }
 
 pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 {
@@ -659,7 +810,12 @@ pub extern "system" fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32 
         set_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     };
+    let started = victory_platform::profile::enabled().then(std::time::Instant::now);
+    let _w = frame_wait(Some(handle as usize));
     let got = object.wait(timeout);
+    if let Some(t) = started {
+        profile_wait(Some(handle as usize), t.elapsed());
+    }
     watched(handle as usize, if got { "wait got it" } else { "wait timed out" }, ms);
     if got {
         WAIT_OBJECT_0
@@ -692,7 +848,7 @@ fn watched(handle: usize, what: &str, arg: u32) {
         }
     }
     if (handle == *WATCH && handle != 0 || lock(&WATCHED).contains(&handle)) && what != "wait timed out" {
-        tracing::warn!("watch {handle:#x}: {what} ({arg}) at image+ {:x?}", native::dump::caller_chain());
+        tracing::warn!("watch {handle:#x}: {what} ({arg}) at image+ {:x?}", caller_chain());
     }
 }
 
@@ -727,7 +883,13 @@ pub extern "system" fn WaitForMultipleObjects(
         return WAIT_FAILED;
     };
     let timeout = (ms != INFINITE).then(|| Duration::from_millis(u64::from(ms)));
+    let started = victory_platform::profile::enabled().then(std::time::Instant::now);
+    let _w = frame_wait(handles.first().map(|&h| h as usize));
     let r = sync::wait_multiple(&objects, wait_all != 0, timeout);
+    if let Some(t) = started {
+        // By the object that ended the wait, when one did.
+        profile_wait(handles.get(r as usize).map(|&h| h as usize).or(None), t.elapsed());
+    }
     if let Some(&h) = handles.get(r as usize) {
         watched(h as usize, "multi wait got it", count);
     }
@@ -964,7 +1126,7 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
     macro_rules! table {
         ($($f:ident),* $(,)?) => {
             match name {
-                $(stringify!($f) => Some($f as *const () as usize),)*
+                $(stringify!($f) => Some(crate::fn_addr!($f)),)*
                 _ => None,
             }
         };
@@ -1010,30 +1172,52 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<usize> {
     )
 }
 
-/// Exceptions: `RtlCaptureContext` and `RaiseException` read the caller's
-/// registers, so they are the loader's own Windows-ABI assembly, bound with
-/// no bridge; the rest are the loader's host functions.
+/// Exceptions on the arm64 host: the loader's dispatcher and unwinder over lifted frames (`seh`), and the
+/// two functions that read the caller's registers as `Raw` thunks over the `Cpu` (`title::arm64`).
+#[cfg(target_arch = "aarch64")]
+fn exceptions(name: &str) -> Option<usize> {
+    use crate::title::arm64::raw_export;
+    Some(match name {
+        "RtlCaptureContext" => raw_export(crate::title::arm64::capture_context),
+        "RaiseException" => raw_export(crate::title::arm64::raise_exception),
+        "DebugBreak" => raw_export(crate::title::arm64::debug_break),
+        "RtlLookupFunctionEntry" => crate::fn_addr!(unwinding::rtl_lookup_function_entry),
+        "RtlVirtualUnwind" => crate::fn_addr!(unwinding::rtl_virtual_unwind),
+        "RtlAddFunctionTable" => crate::fn_addr!(unwinding::rtl_add_function_table),
+        "RtlDeleteFunctionTable" => crate::fn_addr!(unwinding::rtl_delete_function_table),
+        "RtlPcToFileHeader" => crate::fn_addr!(unwinding::rtl_pc_to_file_header),
+        "RtlRestoreContext" => crate::fn_addr!(unwinding::rtl_restore_context),
+        "RtlUnwindEx" => crate::fn_addr!(unwinding::rtl_unwind_ex),
+        "__C_specific_handler" => crate::fn_addr!(unwinding::c_specific_handler),
+        "AddVectoredExceptionHandler" => crate::fn_addr!(unwinding::add_vectored_exception_handler),
+        "RemoveVectoredExceptionHandler" => crate::fn_addr!(unwinding::remove_vectored_exception_handler),
+        "SetUnhandledExceptionFilter" => crate::fn_addr!(unwinding::set_unhandled_exception_filter),
+        _ => return None,
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
 fn exceptions(name: &str) -> Option<usize> {
     use native::seh::api;
     let direct = |address: usize| {
-        native::declare_direct(address);
+        crate::title::declare_direct(address);
         Some(address)
     };
     match name {
         "RtlCaptureContext" => direct(api::capture_context_address()),
         "RaiseException" => direct(api::raise_exception_address()),
         "DebugBreak" => direct(api::debug_break_address()),
-        "RtlLookupFunctionEntry" => Some(api::lookup_function_entry as *const () as usize),
-        "RtlVirtualUnwind" => Some(api::virtual_unwind as *const () as usize),
-        "RtlAddFunctionTable" => Some(api::add_function_table as *const () as usize),
-        "RtlDeleteFunctionTable" => Some(api::delete_function_table as *const () as usize),
-        "RtlPcToFileHeader" => Some(api::pc_to_file_header as *const () as usize),
-        "RtlRestoreContext" => Some(api::restore_context as *const () as usize),
-        "RtlUnwindEx" => Some(api::unwind_ex as *const () as usize),
-        "__C_specific_handler" => Some(api::c_specific_handler as *const () as usize),
-        "AddVectoredExceptionHandler" => Some(api::add_vectored as *const () as usize),
-        "RemoveVectoredExceptionHandler" => Some(api::remove_vectored as *const () as usize),
-        "SetUnhandledExceptionFilter" => Some(api::set_unhandled as *const () as usize),
+        "RtlLookupFunctionEntry" => Some(crate::fn_addr!(api::lookup_function_entry)),
+        "RtlVirtualUnwind" => Some(crate::fn_addr!(api::virtual_unwind)),
+        "RtlAddFunctionTable" => Some(crate::fn_addr!(api::add_function_table)),
+        "RtlDeleteFunctionTable" => Some(crate::fn_addr!(api::delete_function_table)),
+        "RtlPcToFileHeader" => Some(crate::fn_addr!(api::pc_to_file_header)),
+        "RtlRestoreContext" => Some(crate::fn_addr!(api::restore_context)),
+        "RtlUnwindEx" => Some(crate::fn_addr!(api::unwind_ex)),
+        "__C_specific_handler" => Some(crate::fn_addr!(api::c_specific_handler)),
+        "AddVectoredExceptionHandler" => Some(crate::fn_addr!(api::add_vectored)),
+        "RemoveVectoredExceptionHandler" => Some(crate::fn_addr!(api::remove_vectored)),
+        "SetUnhandledExceptionFilter" => Some(crate::fn_addr!(api::set_unhandled)),
         _ => None,
     }
 }
@@ -1165,6 +1349,43 @@ mod clock_tests {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    /// The title works in 4 KiB pages; on a host with larger pages (16 KiB on arm64) committing,
+    /// protecting and decommitting one title page leaves the title's other pages in the same host
+    /// page as they were, and a commit returns the title page's address.
+    #[test]
+    fn title_page_operations_leave_the_rest_of_a_host_page_alone() {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_DECOMMIT: u32 = 0x4000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        let base = VirtualAlloc(std::ptr::null_mut(), 0x10000, MEM_RESERVE, PAGE_READWRITE) as usize;
+        assert_ne!(base, 0);
+        // Two title pages committed, written.
+        assert_eq!(VirtualAlloc(base as *mut c_void, 0x2000, MEM_COMMIT, PAGE_READWRITE) as usize, base);
+        let second = base + 0x1000;
+        assert_eq!(VirtualAlloc((second + 0x10) as *mut c_void, 0x10, MEM_COMMIT, PAGE_READWRITE) as usize, second);
+        // SAFETY: committed read-write just above.
+        unsafe {
+            std::ptr::write_bytes(base as *mut u8, 0xAB, 0x2000);
+        }
+        // The second page read-only does not take writes from the first.
+        let mut old = 0u32;
+        assert_eq!(VirtualProtect(second as *mut c_void, 0x1000, PAGE_READONLY, &mut old), 1);
+        // SAFETY: the first page is still read-write.
+        unsafe { (base as *mut u8).write_volatile(0xCD) };
+        // Decommitting the second page keeps the first one's bytes.
+        assert_eq!(VirtualProtect(second as *mut c_void, 0x1000, PAGE_READWRITE, &mut old), 1);
+        assert_eq!(VirtualFree(second as *mut c_void, 0x1000, MEM_DECOMMIT), 1);
+        // SAFETY: the first page is committed.
+        let first = unsafe { std::slice::from_raw_parts((base + 1) as *const u8, 0xFFF) };
+        assert!(first.iter().all(|&b| b == 0xAB), "the first title page lost its bytes");
+        // SAFETY: as above.
+        assert_eq!(unsafe { (base as *const u8).read_volatile() }, 0xCD);
+        assert_eq!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 1);
+    }
 
     /// A TLS slot freed and handed out again reads 0 in every thread, not what it held before.
     #[test]
@@ -1395,8 +1616,8 @@ mod memory_tests {
         // Committing the final 256 bytes of a reservation must not spill past the reservation end.
         let tail = base.cast::<u8>().wrapping_add(GRANULARITY - 256).cast();
         let committed = VirtualAlloc(tail, 256, MEM_COMMIT, 0x04);
-        let page = mem::page_size();
-        assert_eq!(committed as usize, (tail as usize) & !(page - 1));
+        // The title page's start (4 KiB, what the title is told), whatever the host's page size.
+        assert_eq!(committed as usize, (tail as usize) & !(TITLE_PAGE - 1));
         // SAFETY: the tail page was committed read-write.
         unsafe {
             tail.cast::<u8>().write(0x5A);

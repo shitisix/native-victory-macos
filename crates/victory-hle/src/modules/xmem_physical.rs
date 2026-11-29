@@ -37,7 +37,7 @@ use super::xmem::{commit_refused, on_wine};
 pub(super) const PAGE: usize = 64 << 10;
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
-/// 16: Grand Theft Auto VI keeps them as 21-bit `number >> 4` and rebuilds
+/// 16: the game keeps them as 21-bit `number >> 4` and rebuilds
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
@@ -111,14 +111,14 @@ struct Pool {
     /// Who allocated it (`VICTORY_TRACE_OWNERS`).
     owner: Option<Owner>,
     /// Committed `XMemVirtualAlloc` memory ([`back_with_pool`]): no page numbers reach it.
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     backs: bool,
 }
 
 impl Pool {
     fn new(size: usize) -> std::io::Result<Pool> {
         // Pages are committed when first mapped or written (`commit`) where
-        // the host can be asked to (Grand Theft Auto VI asks for 6.1 GiB at
+        // the host can be asked to (the game asks for 6.1 GiB at
         // once, which a busy Windows host often cannot commit: error 1450).
         // Under Wine a committed section is a sparse file, free until
         // touched, and committing a reserved one page by page costs a
@@ -154,7 +154,7 @@ impl Pool {
             pool,
             info,
             owner: tracing_owners().then(Owner::now),
-            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            #[cfg(target_os = "macos")]
             backs: false,
         })
     }
@@ -329,6 +329,7 @@ fn shown_at(pages: &[usize]) -> Vec<usize> {
 /// view showing them (DirectStorage's page destinations).
 fn report_written(shown: &[usize]) {
     for &page in shown {
+        victory_core::crash::hle::wrote(victory_core::crash::hle::DSTORAGE_PAGES, page as u64, PAGE as u64);
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
         #[cfg(windows)]
@@ -414,7 +415,7 @@ impl Owner {
 
 /// Where title code called the host call this thread is in, as the bridge left it.
 fn title_return() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     {
         use victory_loader::native::teb;
         // SAFETY: a word inside the calling thread's TEB block.
@@ -425,7 +426,7 @@ fn title_return() -> usize {
                 .read_volatile()
         }
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "macos"))]
     0
 }
 
@@ -463,7 +464,7 @@ impl std::fmt::Display for Held {
         match self.owner {
             Some(o) => {
                 write!(f, " made by {} #{}", if o.call.is_empty() { "?" } else { o.call }, o.seq)?;
-                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                #[cfg(target_os = "macos")]
                 if let Some(image) = victory_loader::native::seh::unwind::image_base_of(o.ret) {
                     return write!(f, " from {image:#x}+{:#x}", o.ret - image);
                 }
@@ -507,7 +508,7 @@ fn overlapping(physical: &Physical, base: usize, len: usize) -> Option<(usize, u
         .map(|(&at, (size, slice))| (at, *size, slice))
 }
 
-/// The page number Grand Theft Auto VI rebuilds from `number` (21 bits of `number >> 4`, then
+/// The page number the game rebuilds from `number` (21 bits of `number >> 4`, then
 /// `<< 4`, see [`FRAMES`]) when that is another number.
 fn number_kept(number: usize) -> Option<usize> {
     let kept = number & ((1 << 25) - 1);
@@ -515,7 +516,7 @@ fn number_kept(number: usize) -> Option<usize> {
 }
 
 /// `VirtualFree` of `region` (`case` says how): logs the first view still in it.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn freeing(case: &'static str, region: &Held) {
     let physical = physical();
     if let Some((at, size, slice)) = overlapping(&physical, region.base, region.len) {
@@ -527,14 +528,14 @@ pub(crate) fn freeing(case: &'static str, region: &Held) {
 /// A title mapping of `slice` at `[base, base + len)` outside every region `VirtualAlloc` or
 /// `XMemVirtualAlloc` made: logs it and the nearest region below.
 fn check_region(base: usize, len: usize, slice: &Slice) {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     if tracing_owners()
         && let Err(near) = crate::host_posix::region_of(base, len)
     {
         let view = Held::view(Some(Owner::now()), base, len, slice);
         conflict("a mapping outside every region", &view, &near);
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "macos"))]
     let _ = (base, len, slice);
 }
 
@@ -543,7 +544,7 @@ fn check_region(base: usize, len: usize, slice: &Slice) {
 /// macOS maps with `VM_FLAGS_OVERWRITE`, so anything else there (the host's heap, a library, a
 /// thread's stack) would be replaced without a word; such a mapping is refused, logged once.
 fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    #[cfg(target_os = "macos")]
     {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if crate::host_posix::region_of(base, len).is_ok() {
@@ -565,7 +566,7 @@ fn may_map(physical: &Physical, base: usize, len: usize) -> bool {
         }
         false
     }
-    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "macos"))]
     {
         // Windows maps only into a placeholder, and fails anywhere else.
         let _ = (physical, base, len);
@@ -664,11 +665,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i
 /// macOS: the GPU backend resolves title addresses by pool only.
 #[cfg(not(windows))]
 pub(super) fn back_with_pool(base: usize, len: usize) -> bool {
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let Ok(mut pool) = Pool::new(len) else {
         return false;
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_os = "macos")]
     {
         pool.backs = true;
     }
@@ -696,7 +697,7 @@ pub(super) fn release_pool_backing(base: usize, len: usize) {
 /// still read there, and pages `XMemAllocatePhysicalPages` made outlive their mappings, since
 /// the title may map them again. Guess: the console keeps those pages' contents too; what it does
 /// is unknown, and `VICTORY_TRACE_OWNERS` names such a decommit.
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn decommit(base: usize, len: usize) -> bool {
     let decommit = |at: usize, len| {
         // SAFETY: the title decommits inside its own reservation.
@@ -940,7 +941,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
-/// (Grand Theft Auto VI passes 0 for addresses to clear).
+/// (the game passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
@@ -1063,8 +1064,7 @@ fn map_fresh_scatter(addresses: &[*mut c_void], pages: &[usize]) -> Option<(usiz
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
-/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): Grand Theft Auto
-/// VI maps pages into a pool view, then has the GPU map them into its tiled
+/// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): the game maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _call = enter("map_alias");
