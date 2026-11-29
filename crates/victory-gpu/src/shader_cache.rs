@@ -319,6 +319,7 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
         // Metal's vertex layout rule; the D3D12 host has no such limit.
         mesh_repack: false,
         mesh_fit: false,
+        lds_order_relax: false,
     };
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
@@ -784,6 +785,8 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         let rect = format!("{:?}", victory_shader::emit::Options { rect_list: true, ..crate::native::shaders::options() });
         assert_ne!(native_key(&settings()), native_key(&rect));
+        let relax = format!("{:?}", victory_shader::emit::Options { lds_order_relax: true, ..crate::native::shaders::options() });
+        assert_ne!(native_key(&settings()), native_key(&relax));
     }
 
     /// The current build and the two used last stay; older ones, by their stamp, go. Other

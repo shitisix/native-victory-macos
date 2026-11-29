@@ -589,6 +589,11 @@ pub struct Options {
     /// refuse anyway, whose pixel shaders do not read them (Metal refuses a fragment input no
     /// mesh output writes).
     pub mesh_fit: bool,
+    /// Off by default. A lockstep compute program of several console waves whose LDS atomics hand
+    /// back the old value (`ds_*_rtn_*`, `ds_cmpst_*`) is translated (the host's lane order there
+    /// is any order, which the language allows) instead of refused ([`lockstep::LDS_ORDER`]).
+    /// Untested in game; one synthetic judge run hung (`docs/native-host.md`).
+    pub lds_order_relax: bool,
 }
 
 /// Metal's limit on a mesh program's outputs (vertices times the vertex record plus primitives

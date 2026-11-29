@@ -32,6 +32,8 @@ pub fn options() -> Options {
         mesh_repack: !env_set!("VICTORY_NO_MESH_REPACK"),
         // `VICTORY_MESH_FIT=1` (experiment): clip distances left out of mesh shaders still too big.
         mesh_fit: env_set!("VICTORY_MESH_FIT"),
+        // `VICTORY_LDS_ORDER_RELAX=1` (untested in game): lockstep LDS atomics that return a value translate.
+        lds_order_relax: env_set!("VICTORY_LDS_ORDER_RELAX"),
         ..Options::default()
     }
 }

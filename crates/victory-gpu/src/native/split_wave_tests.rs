@@ -55,9 +55,13 @@ fn run(words: &[u32], lds: u32, flag: u32) -> Vec<u32> {
 
 /// [`run`] of `threads` in a group, with `rsrc2` bits of system SGPRs and LDS.
 fn run_io(words: &[u32], rsrc2: u32, threads: u32, flag: u32) -> Vec<u32> {
+    run_io_with(words, rsrc2, threads, flag, shaders::options())
+}
+
+fn run_io_with(words: &[u32], rsrc2: u32, threads: u32, flag: u32, options: victory_shader::emit::Options) -> Vec<u32> {
     let Some(mut t) = title() else { return Vec::new() };
     let f = Fixture::new(&t);
-    let cs = translate_io(words, 5, rsrc2, threads, shaders::options());
+    let cs = translate_io(words, 5, rsrc2, threads, options);
     let [c, d] = halves(VA_A + 0x4_0000);
     dispatch(&mut t, &cs, &[0, 0, c, d, flag], false);
     assert_eq!(t.shaders.refusals(), 0, "{:?}", t.shaders.refused);
@@ -2726,10 +2730,10 @@ fn an_lds_atomic_returning_its_old_value_hands_every_lane_of_the_wave_its_own_sl
     w.push(S_ENDPGM);
     let rsrc2 = 1 << 15;
     assert_eq!(
-        try_translate_wave(&w, 5, rsrc2, 128, true, shaders::options()).err().map(|e| e.to_string()),
+        try_translate_wave(&w, 5, rsrc2, 128, true, relaxed()).err().map(|e| e.to_string()),
         None
     );
-    let got = run_io(&w, rsrc2, 128, 0);
+    let got = run_io_with(&w, rsrc2, 128, 0, relaxed());
     if got.is_empty() {
         return;
     }
@@ -2738,6 +2742,35 @@ fn an_lds_atomic_returning_its_old_value_hands_every_lane_of_the_wave_its_own_sl
     for pair in slots.windows(2) {
         assert_eq!(pair[1], pair[0] + 1, "slots {slots:?}");
     }
+}
+fn relaxed() -> victory_shader::emit::Options {
+    victory_shader::emit::Options { lds_order_relax: true, ..shaders::options() }
+}
+
+/// Without `lds_order_relax` (the default) the same program is refused.
+#[test]
+fn an_lds_atomic_returning_its_old_value_is_refused_unless_relaxed() {
+    let mut w = vec![0x7E04_0280]; // v_mov_b32 v2, 0
+    w.extend(SECOND_WAVE_ONLY);
+    w.extend([
+        skip_execz(10),
+        0xBE86_03A0, // s_mov_b32 s6, 32
+        0x7D86_0806, // v_cmp_le_u32 vcc, s6, v4
+        0x8006_8806, // s_add_u32 s6, s6, 8
+        0xBE80_106A, // s_bcnt1_i32_b64 s0, vcc
+        branch_scc1(0xFFFC), // back to the v_cmp
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7E10_0281, // v_mov_b32 v8, 1
+        0xD880_0000, 0x0200_0809, // ds_add_rtn_u32 v2, v9, v8
+        S_WAITCNT_LGKM,
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        V_LSHLREV_V1_2_V0,
+    ]);
+    w.extend(GLOBAL_STORE_V2_AT_V1);
+    w.push(S_ENDPGM);
+    let rsrc2 = 1 << 15;
+    let why = try_translate_wave(&w, 5, rsrc2, 128, true, shaders::options()).err().map(|e| e.to_string());
+    assert!(why.is_some(), "translated without the switch");
 }
 /// [`a_ballot_counted_loop_in_one_console_wave_of_two_runs_in_lockstep`] whose lanes then share
 /// LDS across the halves with no barrier (the console runs its wave in lockstep): lane l writes

@@ -98,16 +98,23 @@ pub(super) fn retry(
     if let Some(offset) = divergent(&q, &st) {
         return Err(ShaderError::Unsupported { offset, what: NOT_UNIFORM });
     }
-    // Several console waves: the title's barriers must be where every console wave comes alike.
-    // LDS atomics that hand the old value back stay allowed: the console's lane order there is
-    // the hardware's, not the language's (HLSL's Interlocked* orders no threads, and two waves of
-    // a group race on the console too), so any order the host's lanes take is one the title may
-    // see (docs/defrag-crosslane.md).
+    // Several console waves: the title's barriers must be where every console wave comes alike,
+    // and (unless `Options::lds_order_relax`) no LDS atomic may hand its old value back: the
+    // console orders a wave's lanes there, the two host waves of a console wave run theirs apart,
+    // in either order (docs/defrag-crosslane.md).
     if let StageIo::Cs(cs) = &native.io
         && cs.threads.iter().product::<u32>() > 64
-        && let Some(offset) = wave_split_barrier(&q, &st, io)
     {
-        return Err(ShaderError::Unsupported { offset, what: BARRIER_APART });
+        if let Some(offset) = wave_split_barrier(&q, &st, io) {
+            return Err(ShaderError::Unsupported { offset, what: BARRIER_APART });
+        }
+        if !options.lds_order_relax
+            && let Some(i) = q.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+                matches!(i.fields, Fields::Ds { .. }) && (i.name().contains("_rtn") || i.name().starts_with("ds_cmpst"))
+            })
+        {
+            return Err(ShaderError::Unsupported { offset: i.machine.offset, what: LDS_ORDER });
+        }
     }
     // The fast path's resources: `q` keeps `p`'s values and sites (it only adds a compare before
     // a branch), and a waterfall loop is proved on `p`'s own `s_cbranch_execnz`.
@@ -125,6 +132,10 @@ fn divergent(p: &Program, st: &Structured) -> Option<usize> {
         lanes.then(|| p.blocks[b].insts.last().map_or(0, |i| i.machine.offset))
     })
 }
+
+/// An LDS atomic returning its old value, in lockstep one console wave at a time.
+pub(crate) const LDS_ORDER: &str =
+    "an LDS atomic returning its old value, in lockstep one console wave at a time (the lanes' order)";
 
 /// A title barrier that the console waves of a group may reach apart, in lockstep one console
 /// wave at a time.
