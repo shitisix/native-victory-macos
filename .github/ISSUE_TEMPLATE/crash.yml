@@ -1,0 +1,40 @@
+name: Crash or hang
+description: The host or the title aborts, hangs or ends by itself.
+labels: [crash]
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Commit and switches
+      description: Output of `git rev-parse --short HEAD` and every `VICTORY_*` variable set (especially VICTORY_SUBMIT_THREAD).
+    validations: {required: true}
+  - type: input
+    id: machine
+    attributes:
+      label: Mac, memory, macOS version
+    validations: {required: true}
+  - type: input
+    id: when
+    attributes:
+      label: When it happens
+      description: Seconds since the world was entered, or the phase (boot, load, world).
+    validations: {required: true}
+  - type: input
+    id: rate
+    attributes:
+      label: How often
+      description: "Crashes out of runs, for example 3 of 8, with and without the switch you suspect."
+    validations: {required: true}
+  - type: textarea
+    id: report
+    attributes:
+      label: Crash report summary
+      description: The signal, the faulting image offset, the pool and offset the report names. Paste the few lines, not the log, and nothing that contains game bytes.
+    validations: {required: true}
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Checks
+      options:
+        - label: No game data, no absolute personal paths, no host names in what I pasted.
+          required: true

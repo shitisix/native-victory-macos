@@ -1,0 +1,38 @@
+name: Visual defect
+description: Something is drawn wrong (black, washed out, flicker, missing objects, wrong colours).
+labels: [picture]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not attach screenshots, captures, snapshots or dumps of the game.** Describe the defect and give numbers.
+        Pixel differences against a reference are reported as numbers (max, mean, share over a threshold, region).
+  - type: input
+    id: build
+    attributes:
+      label: Commit and switches
+      description: Output of `git rev-parse --short HEAD` and every `VICTORY_*` variable set.
+    validations: {required: true}
+  - type: input
+    id: machine
+    attributes:
+      label: Mac, memory, macOS version
+    validations: {required: true}
+  - type: textarea
+    id: defect
+    attributes:
+      label: What is wrong, where, when
+      description: Scene or run time, and what you expected instead.
+    validations: {required: true}
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence (numbers only)
+      description: Refused shaders and counts, oracle verdicts, target diffs, profile lines. Shader hashes are fine; shader code is not.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Checks
+      options:
+        - label: Nothing from the game is attached or quoted.
+          required: true

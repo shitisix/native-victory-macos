@@ -1,0 +1,32 @@
+name: Measurement
+description: A speed, memory or correctness number, with how it was taken.
+labels: [measurement]
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Commit and switches
+    validations: {required: true}
+  - type: dropdown
+    id: where
+    attributes:
+      label: Measured in
+      options: [game, replay, oracle, unit test]
+    validations: {required: true}
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers per arm
+      description: One line per run (ms per frame, ms per 1,000 list commands, crash or not), and the median. At least 3 runs per arm when the gain is under 15 %.
+    validations: {required: true}
+  - type: textarea
+    id: method
+    attributes:
+      label: Method
+      description: Same session? Window (for example w60 to w150)? Warm-up run first? Frames dropped and why? Arms alternated?
+    validations: {required: true}
+  - type: input
+    id: machine
+    attributes:
+      label: Mac, memory, macOS version, other load on the machine
+    validations: {required: true}
