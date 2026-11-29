@@ -1,72 +1,101 @@
-# Working on Native VIctory for macOS (for AI coding agents and humans)
+# Working on Native VIctory for macOS (for AI coding agents)
 
-A native macOS port of VIctory, the Xbox Series emulator for the game. The game's x86-64 code runs in our own process under Rosetta. Its Windows/Xbox system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal (`crates/victory-gpu`, `crates/victory-metal`, `crates/victory-shader`). Deep notes: `docs/native-host.md`. Open problems in priority order: `docs/ROADMAP.md`.
+A native macOS port of VIctory, the Xbox Series emulator. The target is the Xbox Series build (1.0.2.1) of a 2026
+open-world title. Its x86-64 code runs in our own process (under Rosetta, or recompiled to arm64). Its Windows and Xbox
+system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 work and GFX10 shaders go to Metal.
+`CLAUDE.md` imports this file. Human contributors: read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Hard rules
 
-- **Nothing from the game goes in the repo:** no executables, data, shaders, disassembly listings, screenshots or audio. `cargo xtask policy` (also a CI test) enforces an allowlist of file types and blocks embedded binary data. Dumps and traces go to a folder outside the repo.
-- Don't vendor Apple's Metal Shader Converter headers or libraries.
-- Don't send game files or bytes to any external service or model.
-- No AI attribution lines (`Co-Authored-By`, "Generated with ...") in commits or PRs.
-- Guesses about undocumented console behaviour are marked in the code and explained in `docs/native-host.md`.
-- New diagnostics are off by default, behind a `VICTORY_*` environment variable, and documented.
+1. **Nothing from the game goes in the repo or anywhere outside the owner's machines:** no executables, lifted code,
+   captures, snapshots, strings, images, audio, shaders or disassembly. Never send game bytes to an external service.
+2. **No SDK material.** No files, text, tables or constants copied from Microsoft's or Apple's SDKs or documentation
+   that are not public. Private reference material stays outside every repository; code stays our own work.
+3. **No personal data:** no names, email addresses, absolute paths of a person's machine, host names, IP addresses or
+   tokens in code, scripts, docs, commits or issues. Use `NV_WORK` and similar variables.
+4. **Nothing irreversible or outward without the owner's go-ahead:** no push, pull request, post, history rewrite or
+   deletion. Move files you do not need into a discard folder instead of deleting them.
+5. **`scripts/guard.sh` must pass** on every commit you make: `scripts/guard.sh --range origin/main..HEAD`.
+6. New behaviour is behind a `VICTORY_*` switch, **default off**, documented in `docs/native-host.md`.
+7. Commits: one change each, in English, saying what, why and how tested, with numbers. Follow the owner's instruction
+   on trailers; this repository's history carries a `Co-Authored-By` trailer for agent-made commits.
+
+## Work order
+
+- **Design before tests.** For a change that touches locks, memory or thread ordering: write the design note
+  (paths, locks, order, why it works, expected milliseconds and from where), check it against the real code, and for
+  risky changes give an independent reviewer only the diff and the note, not your conclusion. Unit tests first; a game
+  run is the last confirmation, not the first.
+- **Profile first.** Every speed change starts from `VICTORY_PROFILE=1` and ends with the same profile showing the bound
+  moved.
+- **Batch.** Collect validated changes into one integration branch, one build, one test session. Smoke-test new
+  switches in combination before measuring any.
+- **Work-in-progress limit:** at most one speed item, one crash item and one shader item open at a time. Finish with a
+  number or a verdict before opening another.
+- **Write down every certainty** the moment you learn it: one line, date, source.
+- **Hypotheses are hypotheses.** Hold one at a time and prove it with a trace or a dump before changing code.
+
+## Claims
+
+Every result is stated with its number, its configuration and where it was measured: game, replay, or unmeasured. No
+"fixed" without a number. Same-session comparisons only; the same configuration varies by about 25 % between sessions.
+Replay for host-only changes (`--bench N`, outputs compared); in game, a fixed window, the median next to the cost per
+1,000 list commands, at least 3 runs per arm for gains under 15 %. Do a warm-up run after every new binary (new
+shader-cache key).
+
+## Running things
+
+- One game run answers one question. Use the shortest run that answers it, logging off except the counters it needs,
+  and never read whole logs: grep or summarise to the few numbers.
+- Game runs go through the canonical launcher script with the switches that work; serialise runs on a machine with a
+  lock; never run two game instances at once, and never kill a process you did not start.
+- A run that overlaps another must not share writable state with it (its own data folder and shader cache).
+- Series of runs: dry-run first, check within 2 minutes that the first run actually started, stop an arm after 2 runs that
+  never reach the world, and always write a done marker. Wait on the marker or a PID, **never on `pgrep -f <pattern>` when
+  your own command line contains the pattern**: it matches itself and waits forever.
+- Do not poll to say you are still waiting. Queue the run, let its completion notify you once, and do other work.
+- Do not read pictures into your context. Compare pictures with tools (pixel difference: max, mean, share over a
+  threshold, per region) and report numbers.
+- Bulk data (builds, dumps, captures, caches) goes on a data disk, not the system disk. Use `CARGO_TARGET_DIR` per
+  branch and share compiled crates with a compiler cache where available.
+
+## Scripts
+
+macOS `/bin/bash` is 3.2: no `declare -A`, no `mapfile`. Dry-run a script (echo the commands) once before a series of
+runs. Never hardcode paths of a person's machine.
 
 ## Build and check
 
-The toolchain is pinned in `rust-toolchain.toml` (1.98.1). Put its own `bin` first on PATH, or Homebrew's rustc breaks the build with "can't find crate for std":
+The toolchain is pinned in `rust-toolchain.toml`. Put its own `bin` first on PATH, or Homebrew's rustc breaks the build.
 
 ```bash
 export PATH="$(rustup run 1.98.1 rustc --print sysroot)/bin:$PATH"
-cargo build --release --target x86_64-apple-darwin -p victory
+cargo build --release -p victory
+cargo test --locked -p victory-gfx10-interp -p victory-shader -p victory-hle -p victory-platform -p victory-formats -p victory-loader -p xtask
+cargo run -p xtask -- policy
+scripts/guard.sh --range origin/main..HEAD
 ```
 
-Before opening a PR, run what CI runs (CI is Windows, so lint for a Windows target):
-
-```bash
-cargo test -p victory-hle -p victory -p victory-gpu -p xtask
-cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnullvm -- -D warnings
-cargo xtask policy
-```
-
-Known flaky under load: `victory-gpu` `memory::tests::a_submission_that_missed_leaves_the_copies_at_once` (being fixed). The victory-gpu tests also crash when run as x86_64 under Rosetta, so run them on the native arm64 host (no `--target`).
-
-## Running the game
-
-You need your own copy of the game. Windowed, for a person: `tools/macos/run-native.sh <game folder>`. Headless, for agents and scripts: `--headless --seconds N`. Logs go to `runs/<date>/victory.log`. `tools/macos/run-summary.sh [log]` summarises a run log (fps per 64 frames, shader stalls and refusals, dropped work, audio, GPU errors, how it ended). Details and diagnostics are in the `run-game` and `debug-graphics` skills (`.claude/skills/`).
-
-- Run one game at a time. If several agents share a machine, serialise runs with a lock: `/usr/bin/lockf -k <some>/game.lock timeout 150 nice <command>`.
-- Keep builds polite: `-j6` or fewer, under `nice`.
-- The game saves its setup choices in `~/.cache/victory/data/7952987A/storage`. Once setup has been completed, runs skip the setup screens; delete that folder to see them again.
-
-## Checking a translator change on a shader corpus
-
-A change under `crates/victory-shader` can be checked against every shader the game registers, without running it. In the tree before the change and in the tree after it: `cargo run --release -p victory-shader --example sweep -- <corpus folder> -j 4 > <outside the repo>/<name>.tsv`. Then `tools/corpus/compare.sh <before>.tsv <after>.tsv` lists the shaders newly translated, the regressions, those whose output changed and those refused for another reason (`--self-test` checks the script). No regression is the bar; explain every changed output.
-
-- The corpus is your own dump (`VICTORY_DUMP_ALL_SHADERS=1 VICTORY_DUMP_REFUSED=<folder>` on a run): game data. It and the sweep files stay outside the repo and are never committed, attached or sent anywhere; quote counts, shader hashes and refusal messages.
-- One target directory per tree, and `-j 4` or fewer for a whole corpus on a shared machine. Details: `docs/native-host.md`, "Sweeping a shader corpus".
+The `victory-gpu` and `victory-metal` tests need a Metal device; run them on the Mac, not in CI.
 
 ## Where things are
 
 | Area | Code |
 |---|---|
 | Loader, threads, SEH, TEB | `crates/victory-loader/src/native/` |
-| System calls (HLE) | `crates/victory-hle/src/modules/` (Xbox/GDK APIs), `src/host_posix/` (Win32, UCRT, WASAPI, XAudio2 on macOS) |
-| Input | `crates/victory-hle/src/modules/gameinput.rs`, `apps/victory/src/window.rs` |
-| GPU host, pipelines, textures | `crates/victory-gpu/src/native/` |
+| Recompiler and runtime (arm64) | `crates/victory-recomp`, `crates/victory-rt` |
+| System calls (HLE) | `crates/victory-hle/src/modules/`, `src/host_posix/` |
+| GPU host, pipelines, textures, lists | `crates/victory-gpu/src/native/` |
+| Capture, replay, oracle | `crates/victory-gpu/src/native/capture/` |
 | Shader translation (GFX10 to DXIL) | `crates/victory-shader/src/emit/` |
+| GFX10 reference interpreter | `crates/victory-gfx10-interp` |
 | Metal backend | `crates/victory-metal/src/` |
-| Setup and run scripts | `tools/macos/` |
+| Profiler and frame timeline | `crates/victory-platform/src/{profile,frame}` |
+| Setup, run, replay and bench scripts | `tools/macos/` |
 
-## How to work
+## Lock ordering in the native host
 
-Before any work, book it (details in `CONTRIBUTING.md`, "Claim it before you start"):
-
-- Find or open the issue for the task. Skip it if it has an assignee or the `claimed` label, or if `gh pr list --state open --search "<issue number> in:title,body"` shows a pull request for it.
-- Comment `/claim` on the issue, then open a draft pull request with `Refs #<issue>` as soon as you have a first commit. A claim with no pull request after 24 hours expires.
-- When the pull request is up and green, pick the next task the same way. Never start a second task on an issue someone else holds.
-
-1. Reproduce with a headless run and the trace variables. Read the log and the image dumps.
-2. Hold one hypothesis at a time and prove it with a trace or dump before changing code.
-3. Fix it in the shared code, with a unit test that fails without the fix.
-4. Update `docs/native-host.md` (what you learned) and, if the status changes, `docs/ROADMAP.md` and the README.
-5. Open a PR against `main`. Every PR needs a passing CI run and the maintainer's review.
+The host has one global lock (TITLE) and several shared maps. Take them in a fixed order and never hold a read lock of
+a map while code that can take its write lock runs: `once` before `strides` before `resources`. The standard
+`RwLock` queues readers behind a waiting writer, so nested reads deadlock. Describe any new lock in
+`docs/native-host.md` before using it.

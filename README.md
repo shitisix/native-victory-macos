@@ -1,135 +1,187 @@
 <h1 align="center">Native VIctory for macOS</h1>
 
 <p align="center">
-A <b>native</b> macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator for the game.<br>
-No Wine, no CrossOver, no Game Porting Toolkit: the game's code runs in our own process, and its GPU work goes straight to Metal.
-</p>
-
-<p align="center">
-<img alt="Apple Silicon M1 or newer" src="https://img.shields.io/badge/Apple%20Silicon-M1%2B-555555">
-<img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-blue">
-<img alt="Status: the prologue runs, the world is still dark and slow" src="https://img.shields.io/badge/status-prologue%20runs%2C%20dark%20and%20slow-orange">
-<img alt="GPL-3.0 licence" src="https://img.shields.io/badge/licence-GPL--3.0-lightgrey">
+A native macOS port of <a href="https://github.com/Marvisak/VIctory">VIctory</a>, the Xbox Series emulator.<br>
+The target is the Xbox Series build (1.0.2.1) of a 2026 open-world title. No Wine, no CrossOver, no Game Porting Toolkit:
+the title's code runs in our own process and its GPU work goes straight to Metal.
 </p>
 
 > [!IMPORTANT]
-> **Not playable yet, but it gets as far as the story.** The game boots natively on a Mac, plays its boot movie, and shows the start screen and every setup screen on Metal at about 30 fps, with sound, keyboard and controllers. Then it loads story mode and runs into the prologue's world: the prologue crash is fixed, and on our test Mac the game keeps running with the dialogue playing. The world is not watchable yet: it draws, but the lighting pass is still refused, so the picture is mostly black, and it runs at about 0.5 fps. Lighting and speed are what everyone is working on now: see [#15](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/15). **No game files are included here, ever.** You need your own legally obtained copy of the game.
+> **Not playable yet.** The title boots, loads its story mode and runs in the world on a Mac, but the world is slow
+> (about 2.6 to 3.8 fps, see below) and the picture is not complete. **No game files are included here, ever.** You need
+> your own legally obtained copy of the game.
 
-📸 **[See the latest screenshots](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/5)** (the game's start screen and setup menus, rendered natively on Metal).
+This repository is a private working tree built on top of the public
+[Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact. It adds
+the work listed in [CHANGELOG.md](CHANGELOG.md): speed switches, a sync fix, a GFX10 interpreter and shader judge, a
+frame profiler, capture and replay tools, and the guard that keeps game data out.
 
-## Why a native port?
+## Measured status
 
-The [Wine-based route](https://github.com/pragyaangaur/VIctory-macOS) stacks the game on Wine, a Windows Direct3D 12 layer and Apple's D3DMetal. This project removes those layers:
+Every number says where it was measured. "Replay" means a captured frame run without the game; "in game" means a real
+run in the world, same session, at least 3 runs per arm.
 
-| Layer | Wine route | Native route (this repo) |
+| Area | State | Evidence |
 | --- | --- | --- |
-| Game code (x86-64) | Wine process under Rosetta | Our own process under Rosetta, or recompiled to arm64 |
-| Windows and Xbox system calls | Wine + VIctory | Reimplemented in Rust for macOS (`victory-hle`, about 1,000 functions) |
-| Console graphics (D3D12.X) | D3D12 → D3DMetal → Metal | Straight to Metal (`victory-gpu`) |
-| Console shaders (GFX10) | → DXIL → D3DMetal | → DXIL → Apple Metal Shader Converter |
+| Boot, menus, story load, world entry | Works on Apple Silicon (M-series, macOS 15 and newer) | native arm64 build reached the world cell in 8 of 8 starts |
+| World frame rate, stable configuration | About 2.65 fps (median 377 ms per frame) | in game, `VICTORY_SUBMIT_THREAD=1`, all speed switches off |
+| World frame rate, speed switches on | About 3.6 to 3.8 fps (median 262 to 278 ms) | in game, same session as above; -30 % in one session, 1 crash in 4 in the final configuration |
+| Descriptor preparation with `VICTORY_DESC_ONCE=1` | -43 % (26.06 to 14.98 ms), host frame -18 % | replay, 3 runs per arm, outputs identical |
+| Sync crash fix (wait-all) | 0 of 6 runs crashed to world+60 s, was about 8 of 10 | in game |
+| Shader translation, judged on real inputs | 773 shaders of one frame: 642 MATCH, 0 confirmed translator bugs | GFX10 oracle, see [docs/native-host.md](docs/native-host.md) |
+| Shader translation, synthetic sweep | 2,734 programs: 1,702 MATCH, 0 confirmed translator bugs, 1 interpreter bug (fixed) | interpreter against translator |
+| Graphics shaders (vertex, pixel, mesh) | Not judged by the oracle in this tree | pixel-shader judging is on a branch that is not merged here yet |
 
-Fewer layers means fewer places for things to break, and much better speed: boot frames run at about 28 to 30 fps.
+The speed gain needs `VICTORY_SUBMIT_THREAD=1`, which still crashes in about 4 of 21 runs. The switches are therefore
+off by default. Speed figures between different sessions, binaries or scenes are not comparable (the same
+configuration varies by about 25 % between runs); only same-session comparisons are quoted.
 
-## Where we are
+## Requirements
 
-| Area | State |
-| --- | --- |
-| Loader: maps the game and its DLLs, TLS, exceptions, threads | ✅ Works |
-| System calls: memory, files, threads, time, C runtime, sockets, audio (XAudio2), DirectStorage | ✅ Works for everything the boot uses |
-| Sound | 🟡 Plays through CoreAudio (the game's Windows Spatial Audio stream, mixed to stereo); reverb is still silent |
-| Loading: DirectStorage reads about 9,500 requests at about 79 MB/s | ✅ Works |
-| GPU: every draw gets a Metal pipeline, built from the console's own pipeline descriptions | ✅ Works (some parts are inferred, see [docs/native-host.md](docs/native-host.md)) |
-| Shaders: GFX10 → DXIL → Metal | 🟡 Most translate, including the world's mesh shaders. A few hundred are still refused once the world loads (most are 64-lane console waves the Mac's 32-lane GPU has to split), and a refused shader's work is skipped. A general fix for that class is being built. Shaders are cached on disk between runs |
-| Boot movie and menus in the window | ✅ The boot movie plays smoothly, and the start screen and setup screens show with correct text and blending. The black window on M1/M2 is fixed ([#91](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/91)) |
-| Start screen ("press A") and input | ✅ Passed; the keyboard and Game Controller pads (Xbox, DualShock 4, DualSense) drive the gamepad in the window |
-| Running past ~50 s | ✅ Fixed: the old Metal GPU timeout is gone ([#2](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/2)) |
-| Story mode load | ✅ Loads, and reaches the prologue |
-| Prologue | 🟡 Runs into the world without crashing; the dialogue plays. The crash (GPU work that overwrote the game's memory) is fixed. With a cold shader cache, the first world frame can still take more than 30 s and trip the game's own watchdog; a second run is usually past it ([#15](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/15)) |
-| World picture | 🔴 The surfaces are drawn (the G-buffer has content), but the compute pass that lights them is still refused, so the screen is mostly black. Being worked on now |
-| World frame rate | 🔴 About 0.5 fps on an M5 Pro with 48 GB (was 0.07). Most of a frame goes to copying the textures the world streams in, one by one; that fix is in progress |
-| macOS 15 | 🟡 Boots and loads, but Apple's Metal compiler crashes on a few world pipelines, which holds the first world frame. Some macOS 27 Macs also report this failure ([#181](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/181)) |
-| Memory on 16 to 24 GB Macs | 🟡 Use the Series S profile (the default there); Series X can run out of GPU memory at the world load. Macs with 32 GB or more keep GPU memory resident in one set by default, which is much faster; on smaller Macs you can try it with `VICTORY_METAL_RESIDENCY_SETS=heap` and tell us how it goes ([#8](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/8), [#79](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/79)) |
-| Apple Silicon recompilation (no Rosetta) | 🟡 The whole game (440,000 functions) recompiles to arm64, and a contributor's branch boots it to the intro at 30 fps ([#115](https://github.com/LakshanSivakumar/Native-Victory-macOS/pull/115)); not on main yet |
-| Gameplay | 🔴 Not yet |
+- An Apple Silicon Mac (M1 or newer), macOS 15 or newer, about 20 GB of free disk.
+- [rustup](https://rustup.rs) (not Homebrew's `rust` package). The toolchain is pinned in `rust-toolchain.toml`.
+- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/).
+- Your own copy of the Xbox Series build of the title.
 
-The live list of open problems, with everything we already know about each one, is in **[docs/ROADMAP.md](docs/ROADMAP.md)**.
-
-## Quick start
-
-You need:
-
-- an Apple Silicon Mac (M1 or newer) with macOS 15 or newer and about 20 GB free;
-- [rustup](https://rustup.rs) (not Homebrew's `rust` package);
-- Apple's free [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) (download and run the installer);
-- your own copy of the Xbox Series game files.
-
-**1. Get the code and build it.**
+## Build and run
 
 ```bash
-git clone https://github.com/LakshanSivakumar/Native-Victory-macOS.git
+git clone https://github.com/shitisix/native-victory-macos.git && cd native-victory-macos
 ```
 
 ```bash
-cd Native-Victory-macOS && tools/macos/native-setup.sh
+tools/macos/native-setup.sh
 ```
-
-The setup script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter. It tells you exactly what to install if anything is missing, then builds `victory`.
-
-**2. Run the game.**
 
 ```bash
 tools/macos/run-native.sh /path/to/your/game/folder
 ```
 
-Point it at the folder that holds `<game>.exe`. A window opens; after a few seconds of black while it loads, you should see the boot movie and then the menus, and the full log is saved under `runs/`. The script also presses Enter for you every two seconds until 80 s to get past the start screen. Click the window and the keyboard drives the game's gamepad:
+The setup script checks Rosetta, the Xcode command line tools, rustup and the Metal Shader Converter, then builds
+`victory`. The run script opens a window and writes the full log under `runs/`. Everything else is in
+[docs/native-host.md](docs/native-host.md): every `VICTORY_*` switch, its default and the measurement behind it.
 
-| Keys | Pad |
-| --- | --- |
-| Enter, Space | A |
-| Escape, Backspace | B |
-| X, Y | X, Y |
-| Arrow keys | D-pad |
-| W A S D | left stick |
-| Tab | Menu (Start) |
-| Q, E | left, right shoulder |
-| Z, C | left, right trigger |
+## Speed switches (all default off)
 
-The backquote key (`` ` ``, or the key left of 1 on ISO keyboards) is not the game's: it cycles the host's statistics overlay (frame rate, memory, CPU by thread, shaders) through off, a basic page and a detailed page. `VICTORY_STATS=1` (or `2`) shows it from the start, and `VICTORY_STATS_LOG=1` logs the same figures once a second ([`docs/native-host.md`](docs/native-host.md), "The host's statistics overlay").
+| Switch | What it does | Measured |
+| --- | --- | --- |
+| `VICTORY_DESC_ONCE=1` | Keeps each descriptor record's translation across frames | replay: descriptors -43 %, host frame -18 % |
+| `VICTORY_UPLOAD_OFF_TITLE=1` | Texture uploads on the submit thread | -9.5 %, one run per arm, inside the noise |
+| `VICTORY_ENCODE_OFF_TITLE=1` | Prepare, encode and commit outside the TITLE lock | -17 %, inside the noise |
+| `VICTORY_LOCK_SPLIT=1` | Translated-record map in 64 read-write shards | moves the wait, frame inside the noise |
+| `VICTORY_RECORD_NO_TITLE=1` | Command-list recording without the TITLE lock | -7 %, raises the crash rate (kept as a reproducer) |
 
-**Controllers.** An Xbox pad, a PS4 DualShock 4 or a PS5 DualSense connected to the Mac (USB, or Bluetooth through System Settings → Bluetooth; on a DualShock 4 hold Share and PS until the light bar flashes to pair) drives the gamepad while the window is in front. The keyboard still works alongside it. On a PlayStation pad Cross, Circle, Square and Triangle are A, B, X and Y, Options is Menu, and Share or a touchpad click is View. With several controllers connected, the one you used last wins. The run log names the controller it picked (`controller: drives the pad`); if it says none, check that macOS sees the controller in System Settings → Game Controllers.
+Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHANGELOG.md](CHANGELOG.md)).
 
-Add `--headless` to run without a window, or `--seconds 60` to stop after a minute.
+## Known issues
 
-**3. Tell us what happened.** Open a [Tester report](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/new?template=tester-report.yml) and attach the log. Reports from different Macs (M1 to M5, 8 GB to 128 GB) are very useful.
+- Crash family with `VICTORY_SUBMIT_THREAD=1`: about 4 in 21 runs, a title object's first qword is overwritten shortly
+  after world entry. The sync wait-all bug was one cause and is fixed; a race exposed by concurrency remains. The GPU,
+  HLE memcpy, file, DirectStorage and audio writers were ruled out. With `VICTORY_SUBMIT_THREAD=0` it did not occur in
+  8 of 8 runs, but the host is slower.
+- The picture is incomplete: compute shaders that the translator refuses (15 of 773 in the judged frame) leave their
+  work undone, and the graphics shaders have not been judged against the interpreter.
+- Float edge cases: denormal handling differs from the console in a few shaders (Metal Shader Converter ignores the
+  DXIL flush-to-zero mode, so only per-operation flushing works).
+- The unit tests that run translated shaders on the GPU need a Mac with a working Metal device.
+- Only same-session speed comparisons are meaningful; see the measuring rules in [CONTRIBUTING.md](CONTRIBUTING.md).
+- The shader-judge, interpreter coverage fixes and a fused legacy multiply-add fix are not merged yet (see the TODO
+  in [CHANGELOG.md](CHANGELOG.md)).
 
 ## Help wanted
 
-Whatever your background, there is something to do:
+- **Crash hunt:** a reproducer exists (`VICTORY_RECORD_NO_TITLE=1`, about 40 % of runs). The writer is title code
+  itself; a page watch on the overwritten object at world entry is the next step.
+- **Speed:** the host is bound by one global lock (TITLE). The title's main thread holds it about 125 ms of a frame.
+- **Shaders:** the 15 refused and 37 unsupported compute shaders, graphics shader judging, denormal rules.
+- **Testers:** runs on other Macs (8 GB to 128 GB), macOS 15 to 27, with the profiler on (`VICTORY_PROFILE=1`).
 
-- **Testers:** run the game on your Mac and file a tester report. No coding needed.
-- **Graphics and Metal:** the shader refusals that keep the world unlit ([#4](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/4)), frame rate in the world, and GPU memory use on 16 to 24 GB Macs.
-- **Debugging:** runs that reach the prologue's world ([#15](https://github.com/LakshanSivakumar/Native-Victory-macOS/issues/15)). Logs from your own Mac help a lot, especially on macOS 15 and on 16 to 24 GB.
-- **Compilers:** the arm64 recompiler (jump tables, SSE, exceptions).
-- **Rust and systems:** missing Windows and Xbox system calls, speed, tests.
-
-Read **[CONTRIBUTING.md](CONTRIBUTING.md)** to get started, then pick something from [docs/ROADMAP.md](docs/ROADMAP.md) or the issues labelled `good first issue`.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
 | Document | What it covers |
 | --- | --- |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Open problems, what is known, where to start |
-| [docs/native-host.md](docs/native-host.md) | The native host in depth: loader, system calls, findings, every diagnostic switch |
+| [docs/native-host.md](docs/native-host.md) | The native host in depth, every diagnostic switch |
 | [docs/metal-backend.md](docs/metal-backend.md) | The Metal backend and the Metal Shader Converter |
-| [docs/architecture.md](docs/architecture.md) | VIctory's overall design |
+| [docs/recompiler.md](docs/recompiler.md) | The arm64 recompiler and runtime |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Open problems |
 | [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be committed |
+| [AGENTS.md](AGENTS.md) | Rules for AI agents working here |
 
 ## Legal
 
-This project contains no game code, assets, keys or Microsoft or Apple SDK files, and never will. Emulation is built from documentation, observation and clean-room analysis. You must supply your own legally obtained copy of the game. Do not post game files or links to them in issues or pull requests.
+This project contains no game code, assets, keys, or Microsoft or Apple SDK files, and never will. Emulation is built
+from documentation, observation and clean-room analysis. You must supply your own legally obtained copy of the game.
+It is not affiliated with or endorsed by the game's publisher, Microsoft or Apple. Licensed under the GPL-3.0
+([LICENSE](LICENSE)). `scripts/guard.sh` and `cargo xtask policy` enforce the rules above on every commit.
 
-Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft or Apple. All trademarks belong to their owners.
+## Acknowledgements
 
-## Credits
+This work stands on other people's. Items are marked **ported** (code or a fix taken over, with its source commit named
+in our history or in a code comment) or **idea / reference** (read, measured against, or used as a design hint; the code
+is ours). Where a name is a git author rather than a GitHub account, it is written as the author appears in the log.
 
-Native VIctory for macOS builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, and on [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by Pragyaan Gaur and its contributors. Their full history is kept in this repository. Licensed under the [GPL-3.0](LICENSE).
+### Upstream project and its contributors
+
+[LakshanSivakumar/Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) is the base. Its full
+history is in this repository, with every commit under its author. The arm64 recompiler and runtime, the native
+host, the Metal path and most of the shader translator come from it. Contributors by GitHub handle, from the
+repository's contributor list (most commits first):
+
+LakshanSivakumar, Marvisak, pragyaangaur, Olima34, brainbudt, Sheffy007, m0rff, lucasferreira1610, Dufftwt,
+Sandile-0511, earpjonathan, AnastasisKon, Repla09, tiagonogueiraa-bit, romainhedouin, shabouwcaw, ShadyUnderLight,
+lautarocherro, AndyLatimer, Maraco91, TG0000, geiyiliyabumo, LouisRiverstone, marquezinii, Quat3rnion, ItsMariusBC,
+r4tedx, maaalrey, curethra, Makto94, ifBars, tedin7, nathanbzrr, fuzeofficlal, 9hvn9yt2vk-netizen, AnoHunted,
+enzoduarte1, FIocker, Tarraga, AwsAli05, BastienRodz, EatCodeSleep2, Texbirds, gagarinyury, mgunes1311-lab,
+evan-kolberg, wz11wz, us3r40456, sys-skye, raffclar, Yaekai, ShivamCodesBS, peter-bonanni, marcus-4, Luizbc2,
+AlanQiang0418, nickorlabs, Rareuncommon, SAitken91, Vanthys, Vaximous, broccolize, hophaver, lameloball2813-ui,
+mimaslifetree, pes7, pushkarreddyy, theappartment, LaunchDoesntCode, Calvix2k, claytonblythe, dhruv0807, Exorion1er,
+GDemay, HailLucifer666, Hayyan612, HenriqueSBueno, jeremygold02, Ketan-Kapse, KoLolX3, catminou4, mikebuckets171,
+divyeshganta, cirddan, davutsimsekk, bvtterbroot, bartikele, booomxd, artor410, alessiodeia, venglov, askharoun,
+ThiagoAlexsander, omeyasawant, Abdellah-Khanani, fluffyflattershy-afk, heromike405-arch, imjustprism, ismailchaka1,
+itsRevela, jsthope, juliocesarshopify-maker, lordon1a, a55uka, nino-exe, sklsp, tjthebigbearcat-hub, zhaibingye,
+AdvaitPalve11, AgneyaK, Alpaca-exe, jamesn-xt, ZekkJJ, CaravelaLabs, SantannaCarlos, Dathinel, dpalacios69, rouges78,
+GeorgiyDemo, DiegoFR20, DocBlack89, DoubleD17, EduBertozzi, giusepperainone, fiestorra, JFIREonFIRE, KLVSH-1,
+KevinPratap, Luislariosss, Lyrnc, npanu420, Nixitov, Nostyxx, and the automated accounts that appear in the
+list. Pull request authors merged upstream count too, for example Sheffy007 (#556, WaitOnAddress).
+
+Work by other authors that this tree carries over by cherry-pick keeps their author name in the commit that folds it
+in (see each commit body): Bahadir (arm64 jump-table recovery, native host, input), Olima34, Sheffy007, Tarraga,
+64bitMango, Carver, lowtide, maaalrey, shabouwcaw, Deliu Alexandru-Darius, Ketan-Kapse, Dhruv Rajput, gdemontalivet.
+
+### Ported
+
+| Source | What it gave us |
+| --- | --- |
+| [Marvisak/VIctory](https://github.com/Marvisak/VIctory) | The original emulator this all grows from. Cube-map coordinate denormal fix 77fd8195 (upstream #1766). |
+| [pragyaangaur/VIctory-macOS](https://github.com/pragyaangaur/VIctory-macOS) | 17b3f900 (flush denormal operands before v_fract/floor/ceil, one hunk), e69981f6 (explicit null root buffers bind null descriptors), #511 (halves of a wave64 meet inside divergent code, extended), #526 by hackgods, the indirect clamp 71d02103. |
+| [64bitMango/VIctory-macOS](https://github.com/64bitMango/VIctory-macOS) | 734af2b: the idle-skips retry in wave sections; design of the replay recorder. |
+| Upstream main, d46c4e29 and others | Each section evaluated once per wave half (fixes #262), by Lakshan Sivakumar. |
+
+### Idea / reference
+
+| Source | What it gave us |
+| --- | --- |
+| pragyaangaur/VIctory-macOS: 0c92fc36 and 6403a071 | RDNA2 `v_fma_legacy_f32` and `v_fmac_legacy_f32` are fused (confirmed in AMD's ISA XML and `llvm-mc`); fix not merged here yet. |
+| pragyaangaur/VIctory-macOS: 4a53da72 (#2306), 720a6450, c52c59aa, 9ece6503, 6c682873, 51b1d12b | Structuriser fix for no-colour-output pixel shaders; a no-draw bench switch; the span refresh bug in copy spans; XMem physical page numbers that alias past 25 bits; early depth/stencil; the 512 MiB raw-view limit. Read and checked against our code. |
+| Marvisak/VIctory: d0fa75e (`VICTORY_RELAX_FLOAT`) | Dropping the console's exact float rules per pass; per-pass numbers guided where Metal time goes. Not implemented. |
+| victory-fork (fxceless; darkworldhm's fork): `ir::whole_sections`, `ir::without_skips`, cbb50b8 | The model for our section lowering (idea, our code), and: a null texture UAV takes the title's view dimension. |
+| [LibsMQG/hle-d3d12-amd](https://github.com/LibsMQG/hle-d3d12-amd) | 7bc5acb (refcounted APU heap allocations against use-after-free), thread-affinity stubs (affinity.rs), texture-sync and submit-thread study: the proof that the host target is reachable. |
+| [507kaz/Project-507](https://github.com/507kaz/Project-507) | Run-ahead submits, the guard-lock split, batching; its own credits list in `docs/credits.md` names the people whose work it carries, and it keeps their authorship. |
+| Morf (m0rff), upstream a0fbd51a | List snapshots under the title lock (candidate for the submit-thread crash). |
+| [64bitMango](https://github.com/64bitMango), halfwave50 | Opt-in switch design (`VICTORY_ALIAS_BUFFERS`), and measured evidence that wired GPU memory un-wiring slows submits 3 to 4 times. |
+| ScarlettMac | A patch queue on pragya's tree; read for what it avoided. |
+| [ProjectLeonida](https://github.com/ProjectLeonida) (NotRexed, Mandy) and Mandy-MacOS (coinbaselarper) | RDNA2 hardware measurements used as the model for float edge cases, the ISA coverage metric, and the host-lock write-ups. |
+| kylepelham/El1xr | Picture and shader fix catalogue (D16_INT, LDS_SUBWORD_CAS, SCC_SIGNED_ADD, sample mask). Read, not ported. |
+| [Deya012/gta6-macos-metal](https://github.com/Deya012/gta6-macos-metal) | Autorelease pools around Metal submits and 16 MiB pool windows. Read, not ported. |
+| [jussisma/VIctory-Metal](https://github.com/jussisma/VIctory-Metal) | Rect-list expansion and position export checks. Read, not ported. |
+
+### Tools and documentation we rely on
+
+- [LLVM AMDGPU backend](https://llvm.org/docs/AMDGPUUsage.html) (`llvm-mc` for gfx1030) to confirm instruction encodings.
+- [Mesa](https://www.mesa3d.org) (RADV and the ACO compiler) as a second reading of RDNA2 semantics.
+- AMD's RDNA2 ISA documentation and machine-readable ISA XML (used by `tools/isa_coverage.py`).
+- Apple's Metal Shader Converter and Metal documentation.
+
+Made with love, frustration, sausage-dog licks and millions of tokens.

@@ -1,95 +1,107 @@
-# Contributing to Native VIctory for macOS
+# Contributing
 
-Thanks for helping. The goal: the game running natively on an Apple Silicon Mac, from a copy the player owns. There is work for testers, Rust programmers, graphics people, reverse engineers and compiler people.
+The goal: the Xbox Series build (1.0.2.1) of a 2026 open-world title running natively on an Apple Silicon Mac, from a
+copy the player owns. This file says how changes are made and what evidence a change needs.
 
 ## The one rule
 
-**Nothing from the game is ever committed or posted.** That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files, disassembly listings and screenshots of game content. The same goes for Microsoft's GDK and Apple's SDK files (the Metal Shader Converter is installed by each user, never vendored). `cargo xtask policy` checks this. Pull requests that break it are closed. Findings such as "the boot waits on the record at this address" are fine and welcome; copied code or bytes are not.
+**Nothing from the game is ever committed, posted or attached.** That covers executables, DLLs, shaders, textures, audio,
+keys, dumps, captures, snapshots, lifted code, disassembly, and screenshots of game content. The same goes for
+Microsoft or Apple SDK files. Captures, snapshots and dumps stay on your disk, outside the repository.
+`scripts/guard.sh` and `cargo xtask policy` enforce this; CI runs both. If either blocks your commit, fix the commit.
+Do not weaken the check.
 
 ## Set up
 
-Follow the [Quick start](README.md#quick-start). The native probe tests build a small Windows program, and the clippy gate checks a Windows target, so also install the cross tools and that target:
+Follow the build steps in [README.md](README.md#build-and-run). Then check that the tests pass before you change
+anything:
 
 ```bash
-brew install llvm lld mingw-w64 && rustup target add --toolchain 1.98.1 x86_64-pc-windows-gnullvm
+cargo test --locked -p victory-gfx10-interp -p victory-shader -p victory-hle -p victory-platform -p victory-formats -p victory-loader -p xtask
 ```
 
-Then make sure the tests pass before you change anything:
+The tests for `victory-gpu` and `victory-metal` need a real Metal device and are not run in CI.
 
-```bash
-rustup run 1.98.1 cargo test --target x86_64-apple-darwin -p victory-hle -p victory-loader -p victory
-```
+## One change per pull request
 
-```bash
-rustup run 1.98.1 cargo test -p victory-shader -p victory-hle
-```
+- One pull request is one change, one feature area, one reason. A speed switch, a shader fix and a doc rewrite are
+  three pull requests.
+- A fix comes with a unit test that fails without the fix, where it can be tested without the game.
+- Commit messages say what, why and how it was tested, with numbers (see Evidence below).
 
-The CI gate is a strict clippy run for Windows, which you can run on a Mac:
+## Switches: default off
 
-```bash
-rustup run 1.98.1 cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm -- -D warnings
-```
+- Anything that changes behaviour in a way that is not proven is behind a `VICTORY_*` environment variable, **default
+  off**. It is documented in [docs/native-host.md](docs/native-host.md) with its default and what it was measured to do.
+- Diagnostics are off by default and cost nothing when off.
+- A switch is promoted to default on in a separate pull request, with the evidence below for the default configuration.
+- A new switch is tested together with the other switches that are on (all on, reaches the world) before it is
+  measured alone. A lock removed in one place moves the wait to the next one.
 
-## Find something to work on
+## Design note
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) lists the open problems, with what is already known about each.
-- Issues labelled `good first issue` are small and self-contained, and `help wanted` marks where help moves things most.
+For anything that touches locks, shared state, memory or thread ordering, the pull request has a short design note
+before any game run:
 
-## Claim it before you start
+1. the code paths touched and the locks or shared state they use;
+2. the ordering (which lock before which), and why there is no cycle;
+3. why it works, and what milliseconds are expected and from where;
+4. checked against the code, not from memory.
 
-The issue tracker is the task queue. Two people have fixed the same thing on the same day more than once, so every piece of work is booked on an issue first.
+The standard-library `RwLock` queues readers behind a waiting writer: nested read locks deadlock as soon as a writer
+queues (this happened with `VICTORY_DESC_ONCE` and `VICTORY_ENCODE_OFF_TITLE`). Say which locks are held when you take
+another one.
 
-1. **Check that it is free.** The issue has no assignee and no `claimed` label, and no open pull request mentions it:
+## Evidence rules
 
-   ```bash
-   gh pr list --state open --search "<issue number> in:title,body"
-   ```
+Every claim in a pull request or commit message has: **the number, the configuration, and where it was measured**
+(game, replay, or unmeasured). "Fixed" without a number is not accepted.
 
-2. **No issue for it yet?** Open one, with what is wrong and what you plan to do.
-3. **Claim it.** Comment `/claim` on the issue. That assigns it to you and adds the `claimed` label. If someone else holds it, you are told so; pick another, or ask them in the thread.
-4. **Open a draft pull request early**, with `Refs #<issue>` in its description, as soon as you have a first commit. The draft is what tells everyone the work is real.
-5. **Claims expire.** With no pull request that mentions the issue after 24 hours, or no activity on that pull request for 72 hours, the claim is removed and the issue is free again. Comment `/release` to give one up sooner.
+- **What** changed, **why** (the profile, the log line, the oracle result that pointed at it), **how tested**.
+- Say what was *not* tested.
+- Quote counts, hashes and refusal messages, never log excerpts, and never game data.
+- A negative result is a result. Say "no gain" with the numbers.
 
-Then the loop is: develop, test, push, pick the next task, check that it is free, claim it, start.
+## Measuring rules
 
-One issue is one task. If an issue covers several pieces of work (a tracking issue), say in your `/claim` comment which piece you are taking, or open a smaller issue for it and claim that.
+- **Profile first.** A speed change starts from a frame profile (`VICTORY_PROFILE=1`) that names the bottleneck, and ends
+  with the same profile showing the bound moved. Target the bottleneck the profile names.
+- **Host-only changes** are measured on a replay (`--bench N`, about 2 % spread), with `--compare` showing the outputs are
+  unchanged.
+- **In game:** the same session, a fixed window of the run (for example w60 to w150), the median and the cost per 1,000
+  list commands side by side, frames with pipeline compiles or CPU texture loads dropped, and **at least 3 runs per arm**
+  when the expected gain is under 15 %. Runs alternate between arms.
+- **Do a warm-up run first.** A new binary has a new shader cache key; the first run compiles and is not comparable.
+- **The same configuration varies by about 25 % between sessions.** Never compare numbers from different binaries,
+  scenes or sessions.
+- **Crash rates need runs.** State the runs (for example 1 of 4) and do not call a result significant that is not.
+- **One question per run.** Use the shortest run that answers it and turn off logging except the counters needed.
 
-## How the code is laid out
+## Shader and ISA changes
 
-| Crate | What it does |
-| --- | --- |
-| `crates/victory-loader` | Maps the game's PE files, TLS, exceptions, the Windows↔macOS calling-convention bridge (`native/`) |
-| `crates/victory-hle` | The Windows and Xbox system calls, reimplemented (`host_posix/` for macOS, `modules/` for Xbox APIs) |
-| `crates/victory-gpu` | Console Direct3D 12.X; `native/` is the Metal path |
-| `crates/victory-shader` | GFX10 (RDNA2) shader decoding and translation to DXIL |
-| `crates/victory-metal` | Metal and Metal Shader Converter glue |
-| `crates/victory-platform` | Memory, threads and sync on macOS and Windows |
-| `apps/victory` | The command-line front end (`victory run`) |
+The interpreter (`victory-gfx10-interp`) and the translator (`victory-shader`) must agree with the console's RDNA2
+semantics. A translator change cites the ISA rule it follows and is checked by a unit test with a CPU model, by the
+oracle on real inputs, or both. Guesses about undocumented console behaviour are marked as guesses in the code and in
+docs/native-host.md.
 
-## Debugging a run
+## Scripts
 
-Every diagnostic is an environment variable, documented in [docs/native-host.md](docs/native-host.md) under "Bring-up diagnostics". A few common ones:
+Scripts must run on macOS's `/bin/bash` 3.2: no `declare -A`, no `mapfile`, no `${var,,}`. Never wait with `pgrep -f
+<pattern>` when the waiting command line itself contains `<pattern>` (it matches itself and loops forever); wait on a
+marker file or a PID. Do not hardcode personal paths or host names: use environment variables such as `NV_WORK`.
 
-| Variable | What it does |
-| --- | --- |
-| `VICTORY_GUESS_GRAPHICS=1` | Build graphics pipelines from the console descriptions (on by default in `run-native.sh`) |
-| `VICTORY_DUMP_TARGETS=<dir>,<s>,<every>` | Save render targets as PNGs |
-| `VICTORY_TRACE_FAILS=1` | Log every failing system call |
-| `VICTORY_DUMP_THREADS=<s>` | Dump every thread's stack after `<s>` seconds |
-| `VICTORY_DEBUG_PS=in<N>` / `VICTORY_DEBUG_VS_POS=1` | Graphics bisection switches |
+## Pull request checklist
 
-## Pull requests
+The template asks for What, Why, How tested, and Risks and switch. Before you open it:
 
-- Keep each pull request to one change, with a test where it is testable without the game.
-- Run the tests and the clippy gate above.
-- Gate new diagnostics behind a `VICTORY_*` variable and document them in docs/native-host.md.
-- When you guess at undocumented console behaviour, say so in a comment and in native-host.md's list of guesses.
-- By contributing, you agree to license your work under the GPL-3.0.
+- [ ] one change, with a test where it is testable without the game
+- [ ] new behaviour behind a `VICTORY_*` switch, default off, documented
+- [ ] numbers, configuration and where they were measured
+- [ ] `scripts/guard.sh --range origin/main..HEAD` is clean
+- [ ] no game data of any kind
+
+By contributing, you agree to license your work under the GPL-3.0.
 
 ## Be kind
 
-Be patient with newcomers, assume good faith, and keep discussion about the code. Harassment of any kind isn't tolerated.
-
-## Using an AI coding agent
-
-`AGENTS.md` (read by Codex and most agents; `CLAUDE.md` imports it for Claude Code) has the build, check and run commands and the hard rules. `.claude/skills/` has step-by-step skills: `run-game`, `debug-graphics` and `add-hle-function`.
+Be patient with newcomers, assume good faith, and keep discussion about the code.
