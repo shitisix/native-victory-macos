@@ -18,6 +18,33 @@ This repository is a private working tree built on top of the public
 the work listed in [CHANGELOG.md](CHANGELOG.md): speed switches, a sync fix, a GFX10 interpreter and shader judge, a
 frame profiler, capture and replay tools, and the guard that keeps game data out.
 
+## Native, and what is not native yet
+
+<p align="center"><img src="docs/images/architecture.svg" alt="Architecture: title code, recompiler, system calls, native host, shader translator, Metal" width="100%"></p>
+
+**Native today:** the title's x86-64 code is recompiled ahead of time to arm64 and runs in our own process (Rosetta
+is the fallback, not a requirement). Its system calls are our Rust code, its GPU work goes to Metal through our own
+host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between the game and macOS.
+
+**Not native yet:**
+
+- Shaders take a detour: GFX10 code is translated to DXIL, then Apple's Metal Shader Converter turns DXIL into Metal.
+  A direct GFX10 to Metal IR path does not exist yet, and a few shaders are still refused.
+- A few title functions are not lifted to arm64 yet; reaching one stops the run with a clear trap message.
+- The Series S upscaler (FSR 4) is not replaced by MetalFX yet.
+
+## What we measured and how we attack each problem
+
+| Problem | What we measured | Where | Next step |
+| --- | --- | --- | --- |
+| Faces and hair (#1) | Face network shaders match the console on the oracle; waiting for pipelines cuts dropped draws 7,328 to 644, glitches remain | oracle; game, cold cache | A/B the heap-defrag shader fix (`VICTORY_LDS_ORDER_RELAX=1`), then capture a bad frame and map it to shaders |
+| Refused shaders (#5) | 4 kinds in game: LDS atomics order (fixed behind a switch), first-lane read across host waves, descriptor read as data, mesh output over 32 KB | game logs | One design note and translator test per kind, oracle verdict before merge |
+| Shader correctness (#6) | Compute: 680 strict / 693 interval pass of 773; pixel: 301 of 386 judged pass | oracle, one captured frame | Triage the 33 large pixel mismatches; judge vertex and mesh shaders |
+| Audio (#2) | Stutter while loading, voices ahead of the picture | game, by ear | Warm-cache run to separate loading from the audio path; XMA timing |
+| Crash with speed switches (#4) | About 1 in 3-4 runs, `image+0x55e56d0`, a title object overwritten; 0 of 8 with the stable configuration | game | Page-watch the object (mprotect) to catch the writer |
+| Series S black (#3) | Reaches the world (stable configuration), 3.7 fps, GPU busy 23 % | game | Replace FSR 4 with MetalFX at the upscaler's API |
+| Speed (#7) | ~3.5 fps, CPU bound; title lock ~125 ms per frame; texture uploads ~460 ms of work per second; title code alone ~140 ms | game, profiler | Fix #4 to use the speed switches (377 to 262 ms measured); no-op mirror when unchanged; write tracking for textures |
+
 ## Measured status
 
 Every number says where it was measured. "Replay" means a captured frame run without the game; "in game" means a real
