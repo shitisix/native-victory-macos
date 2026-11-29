@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 victory-backend.workspace = true
+victory-platform.workspace = true
 blake3.workspace = true
 
 # Everything is macOS-only; on other targets the crate builds as an empty binary.

@@ -39,6 +39,7 @@ fn srv_and_uav_through_a_descriptor_table() {
             },
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
+            barrier: true,
             indirect: None,
             count: None,
         }];
@@ -89,6 +90,9 @@ impl Grid<'_> {
                 address: [Address::Clamp; 3],
                 border_color: BorderColor::TransparentBlack,
                 max_anisotropy: 1,
+                compare: None,
+                lod_min: 0.0,
+                lod_max: f32::MAX,
             })
             .unwrap();
         m.write_sampler(&smp, 0, &s, 0.0);
@@ -109,6 +113,7 @@ impl Grid<'_> {
                 self.z,
             ],
             threads_per_group: [4, 4, 1],
+            barrier: true,
             indirect: None,
             count: None,
         }];
@@ -563,6 +568,7 @@ fn indirect_dispatch_reads_its_group_counts_from_title_memory() {
             },
             groups: [0, 0, 0],
             threads_per_group: [64, 1, 1],
+            barrier: true,
             indirect: Some((&a.buf, a.at(record) as *const u8)),
             count: None,
         }];
@@ -600,6 +606,7 @@ fn a_count_buffer_limits_the_indirect_dispatches_that_run() {
                     },
                     groups: [0, 0, 0],
                     threads_per_group: [64, 1, 1],
+                    barrier: true,
                     indirect: Some((&a.buf, a.at(records + 12 * i as usize) as *const u8)),
                     count: Some((&a.buf, a.at(counter) as *const u8, i)),
                 })
@@ -636,6 +643,7 @@ fn zero_sized_dispatch_and_blit_do_not_fail_validation() {
             },
             groups: [0, 1, 1],
             threads_per_group: [64, 1, 1],
+            barrier: true,
             indirect: None,
             count: None,
         }];

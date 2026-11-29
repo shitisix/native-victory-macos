@@ -8,7 +8,7 @@
 
 use crate::metal::{Metal, Queue};
 use crate::gfx::Texture;
-use crate::resources::PresentBackend;
+use crate::resources::{HudText, LoadingFrame, PresentBackend};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::msg_send;
@@ -18,6 +18,7 @@ use objc2_metal::*;
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Draws a texture over the whole target. Compiled by Metal's own compiler at run time (this is
 /// the one shader of the backend that is not converted DXIL).
@@ -36,6 +37,33 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> source [[
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     return source.sample(s, in.uv);
 }
+// The loading picture: a quad (its corners in clip space, in bytes) sampled with linear filtering.
+vertex Out image_vertex(uint v [[vertex_id]], constant float4& box [[buffer(0)]]) {
+    uint k = (v < 3) ? v : (v == 3 ? 2 : (v == 4 ? 1 : 3));
+    Out o;
+    o.position = float4((k & 1) ? box.z : box.x, (k & 2) ? box.w : box.y, 0.0, 1.0);
+    o.uv = float2((k & 1) ? 1.0 : 0.0, (k & 2) ? 1.0 : 0.0);
+    return o;
+}
+fragment float4 image_fragment(Out in [[stage_in]], texture2d<float> source [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return float4(source.sample(s, in.uv).rgb, 1.0);
+}
+// The overlays (`overlay`): one instance a rectangle, its corners in clip space, blended over.
+struct Rect { float4 box; float4 colour; };
+struct RectOut { float4 position [[position]]; float4 colour; };
+constant uint CORNERS[6] = { 0, 1, 2, 2, 1, 3 };
+vertex RectOut overlay_vertex(uint v [[vertex_id]], uint i [[instance_id]], const device Rect* rects [[buffer(0)]]) {
+    Rect r = rects[i];
+    uint k = CORNERS[v];
+    RectOut o;
+    o.position = float4((k & 1) ? r.box.z : r.box.x, (k & 2) ? r.box.w : r.box.y, 0.0, 1.0);
+    o.colour = r.colour;
+    return o;
+}
+fragment float4 overlay_fragment(RectOut in [[stage_in]]) {
+    return in.colour;
+}
 "#;
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -51,6 +79,7 @@ unsafe impl Send for Drawable {}
 
 impl AcquisitionLayer {
     fn next(&self) -> Option<Drawable> {
+        let _w = victory_platform::frame::Span::wait(victory_platform::frame::Col::Drawable, 0);
         self.0.nextDrawable().map(Drawable)
     }
 }
@@ -70,6 +99,32 @@ pub struct Surface {
     frames: std::cell::Cell<u64>,
     /// `VICTORY_COUNT_GREEN` state: pixel probes of frames the GPU has not finished, and pacing.
     green: RefCell<GreenCount>,
+    /// The loading indicator drawn over the next frames, if any (`PresentBackend::set_loading`).
+    loading: std::cell::Cell<Option<LoadingFrame>>,
+    /// The statistics overlay (`PresentBackend::set_hud`).
+    hud: RefCell<Hud>,
+    /// The loading picture's texture: not looked for until a frame shows the indicator, then
+    /// kept (`Some(None)`: none to draw).
+    loading_image: RefCell<Option<Option<LoadingImage>>>,
+}
+
+/// The loading picture on the GPU, and its size.
+struct LoadingImage {
+    tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    width: usize,
+    height: usize,
+}
+
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+/// The statistics overlay's text, and its rectangles laid out for one drawable size, kept until
+/// the text or the size changes (a new text comes once a second; frames in between draw the same
+/// buffer).
+#[derive(Default)]
+struct Hud {
+    text: Option<Arc<HudText>>,
+    /// (version, width, height) laid out, the buffer and its rectangles.
+    drawn: Option<((u64, usize, usize), Buffer, usize)>,
 }
 
 /// `VICTORY_COUNT_GREEN=1`: each presented frame has nine pixels (a 3 by 3 grid at a quarter, a
@@ -214,30 +269,56 @@ impl Metal {
     }
 }
 
+/// What a present pipeline draws.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The title's image.
+    Title,
+    /// The overlays' rectangles.
+    Rects,
+    /// The loading picture.
+    Picture,
+}
+
+/// The pipeline that draws into drawables of `format`: the title's image, the overlays'
+/// rectangles or the loading picture.
 fn pipeline(
     m: &Metal,
     surface: &Surface,
     format: MTLPixelFormat,
+    kind: Kind,
 ) -> Result<Pipeline, String> {
-    if let Some(p) = surface.pipelines.borrow().get(&format.0) {
+    let overlay = kind == Kind::Rects;
+    let key = format.0 << 2 | kind as usize;
+    if let Some(p) = surface.pipelines.borrow().get(&key) {
         return Ok(p.clone());
     }
     let d = MTLRenderPipelineDescriptor::new();
     let name = |s: &str| NSString::from_str(s);
-    d.setVertexFunction(surface.library.newFunctionWithName(&name("present_vertex")).as_deref());
-    d.setFragmentFunction(
-        surface
-            .library
-            .newFunctionWithName(&name("present_fragment"))
-            .as_deref(),
-    );
+    let (vertex, fragment) = match kind {
+        Kind::Rects => ("overlay_vertex", "overlay_fragment"),
+        Kind::Picture => ("image_vertex", "image_fragment"),
+        Kind::Title => ("present_vertex", "present_fragment"),
+    };
+    d.setVertexFunction(surface.library.newFunctionWithName(&name(vertex)).as_deref());
+    d.setFragmentFunction(surface.library.newFunctionWithName(&name(fragment)).as_deref());
     // SAFETY: colour attachment 0 always exists.
-    unsafe { d.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(format);
+    let a = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+    a.setPixelFormat(format);
+    if overlay {
+        // Source over: the statistics overlay's backing is translucent; opaque rectangles (all of
+        // the loading indicator's) replace what is under them as before.
+        a.setBlendingEnabled(true);
+        a.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        a.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        a.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        a.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    }
     let p = m
         .dev
         .newRenderPipelineStateWithDescriptor_error(&d)
         .map_err(|e| e.localizedDescription().to_string())?;
-    surface.pipelines.borrow_mut().insert(format.0, p.clone());
+    surface.pipelines.borrow_mut().insert(key, p.clone());
     Ok(p)
 }
 
@@ -277,7 +358,18 @@ impl PresentBackend for Metal {
             last: RefCell::default(),
             frames: Default::default(),
             green: Default::default(),
+            loading: Default::default(),
+            hud: Default::default(),
+            loading_image: Default::default(),
         })
+    }
+
+    fn set_loading(&self, surface: &Surface, frame: Option<LoadingFrame>) {
+        surface.loading.set(frame);
+    }
+
+    fn set_hud(&self, surface: &Surface, hud: Option<Arc<HudText>>) {
+        surface.hud.borrow_mut().text = hud;
     }
 
     fn present(
@@ -327,7 +419,7 @@ impl PresentBackend for Metal {
             let e = cb
                 .renderCommandEncoderWithDescriptor(&pass)
                 .ok_or("no render encoder")?;
-            let state = pipeline(self, surface, target.pixelFormat())?;
+            let state = pipeline(self, surface, target.pixelFormat(), Kind::Title)?;
             e.setRenderPipelineState(&state);
             // SAFETY: slot 0 of the fragment stage takes the source texture.
             unsafe { e.setFragmentTexture_atIndex(Some(&src), 0) };
@@ -335,6 +427,13 @@ impl PresentBackend for Metal {
             unsafe {
                 e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3)
             };
+            if let Some(frame) = surface.loading.get() {
+                draw_loading(self, surface, &e, &target, &frame)?;
+            }
+            if surface.hud.borrow().text.is_some() {
+                draw_hud(self, surface, &e, &target)?;
+            }
+            crate::stats::presented((src.width(), src.height()), (target.width(), target.height()));
             e.endEncoding();
             let probe = if counting_green() { probe_pixels(self, &cb, &src) } else { None };
             cb.presentDrawable(ProtocolObject::from_ref(&*drawable));
@@ -351,6 +450,150 @@ impl PresentBackend for Metal {
             Ok(true)
         })
     }
+}
+
+/// The loading indicator's rectangles over the drawable `target`, after the title's image in
+/// the same pass (`overlay`). Out of line: the present runs in `PresentX`'s call chain, whose
+/// stack frame must stay small.
+#[inline(never)]
+fn draw_loading(
+    m: &Metal,
+    surface: &Surface,
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    target: &ProtocolObject<dyn MTLTexture>,
+    frame: &LoadingFrame,
+) -> Result<(), String> {
+    let (w, h) = (target.width() as f32, target.height() as f32);
+    ensure_loading_image(m, surface, None);
+    let image = surface.loading_image.borrow();
+    let Some(Some(image)) = image.as_ref() else {
+        let Some(buf) = rect_buffer(m, w, h, &crate::overlay::layout(w, h, frame))? else { return Ok(()) };
+        return draw_rects(m, surface, e, target, &buf.0, buf.1);
+    };
+    // The picture over black, fitted and centred; the bar and the text near the bottom over it.
+    let black = crate::overlay::Rect { x0: 0.0, y0: 0.0, x1: w, y1: h, colour: [0.0, 0.0, 0.0, 1.0] };
+    if let Some(buf) = rect_buffer(m, w, h, &[black])? {
+        draw_rects(m, surface, e, target, &buf.0, buf.1)?;
+    }
+    let (x0, y0, x1, y1) = crate::loading_image::fit(w, h, image.width as f32, image.height as f32);
+    let corners = [x0 / w * 2.0 - 1.0, 1.0 - y0 / h * 2.0, x1 / w * 2.0 - 1.0, 1.0 - y1 / h * 2.0];
+    let state = pipeline(m, surface, target.pixelFormat(), Kind::Picture)?;
+    e.setRenderPipelineState(&state);
+    // SAFETY: setVertexBytes copies the 16 bytes (a float4) before returning; slot 0 of the
+    // fragment stage takes the picture; six vertices, no other buffers.
+    unsafe {
+        e.setVertexBytes_length_atIndex(std::ptr::NonNull::from(&corners).cast(), 16, 0);
+        e.setFragmentTexture_atIndex(Some(&image.tex), 0);
+        e.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+    }
+    let rects = crate::overlay::layout_at(w, h, frame, crate::overlay::OVER_IMAGE);
+    let Some(buf) = rect_buffer(m, w, h, &rects)? else { return Ok(()) };
+    draw_rects(m, surface, e, target, &buf.0, buf.1)
+}
+
+/// Makes the loading picture's texture, once per surface: from `path`, or from
+/// `loading_image::path()` (`VICTORY_LOADING_IMAGE`) when `None`. Nothing is read before the
+/// first frame that shows the indicator, so the off path never gets here.
+fn ensure_loading_image(m: &Metal, surface: &Surface, path: Option<&std::path::Path>) {
+    if surface.loading_image.borrow().is_some() {
+        return;
+    }
+    let image = path
+        .map(std::path::Path::to_path_buf)
+        .or_else(crate::loading_image::path)
+        .and_then(|p| crate::loading_image::load(&p))
+        .and_then(|d| {
+            let td = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm,
+                    d.width,
+                    d.height,
+                    false,
+                )
+            };
+            td.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = m.dev.newTextureWithDescriptor(&td)?;
+            let region = MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: d.width, height: d.height, depth: 1 },
+            };
+            // SAFETY: `rgba` is `width * 4 * height` bytes, the region at that pitch.
+            unsafe {
+                tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                    region,
+                    0,
+                    std::ptr::NonNull::new(d.rgba.as_ptr().cast_mut().cast())?,
+                    d.width * 4,
+                )
+            };
+            Some(LoadingImage { tex, width: d.width, height: d.height })
+        });
+    *surface.loading_image.borrow_mut() = Some(image);
+}
+
+/// Overlay rectangles in drawable pixels of a `w` by `h` drawable, in clip space in a new shared
+/// buffer, with their number; `None` for none.
+fn rect_buffer(m: &Metal, w: f32, h: f32, rects: &[crate::overlay::Rect]) -> Result<Option<(Buffer, usize)>, String> {
+    let rects: Vec<[f32; 8]> = rects
+        .iter()
+        .map(|r| {
+            let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
+            let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);
+            let [cr, cg, cb, ca] = r.colour;
+            [x0, y0, x1, y1, cr, cg, cb, ca]
+        })
+        .collect();
+    if rects.is_empty() {
+        return Ok(None);
+    }
+    let bytes = std::mem::size_of_val(rects.as_slice());
+    let buf = m
+        .dev
+        .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+        .ok_or("no buffer for an overlay")?;
+    // SAFETY: the new shared buffer holds `bytes` bytes, the size of `rects`.
+    unsafe { std::ptr::copy_nonoverlapping(rects.as_ptr().cast::<u8>(), buf.contents().as_ptr().cast::<u8>(), bytes) };
+    Ok(Some((buf, rects.len())))
+}
+
+/// `count` rectangles of `buf` over the drawable, blended.
+fn draw_rects(
+    m: &Metal,
+    surface: &Surface,
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    target: &ProtocolObject<dyn MTLTexture>,
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    count: usize,
+) -> Result<(), String> {
+    let state = pipeline(m, surface, target.pixelFormat(), Kind::Rects)?;
+    e.setRenderPipelineState(&state);
+    // SAFETY: slot 0 of the vertex stage takes the rectangles, 32 bytes each; six vertices an
+    // instance, one instance a rectangle.
+    unsafe {
+        e.setVertexBuffer_offset_atIndex(Some(buf), 0, 0);
+        e.drawPrimitives_vertexStart_vertexCount_instanceCount(MTLPrimitiveType::Triangle, 0, 6, count);
+    }
+    Ok(())
+}
+
+/// The statistics overlay over the drawable `target`: its rectangles are laid out once per text
+/// and drawable size, then the same buffer is drawn each frame. Out of line, as `draw_loading`.
+#[inline(never)]
+fn draw_hud(
+    m: &Metal,
+    surface: &Surface,
+    e: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Result<(), String> {
+    let mut hud = surface.hud.borrow_mut();
+    let Some(text) = hud.text.clone() else { return Ok(()) };
+    let key = (text.version, target.width(), target.height());
+    if hud.drawn.as_ref().is_none_or(|d| d.0 != key) {
+        let (w, h) = (key.1 as f32, key.2 as f32);
+        hud.drawn = rect_buffer(m, w, h, &crate::overlay::hud(w, h, &text.lines))?.map(|(b, n)| (key, b, n));
+    }
+    let Some((_, buf, count)) = &hud.drawn else { return Ok(()) };
+    draw_rects(m, surface, e, target, buf, *count)
 }
 
 /// Copies the nine probe pixels of `src` (8-bit RGBA or BGRA) into a new shared buffer, in `cb`.
@@ -399,6 +642,242 @@ mod tests {
         // BGRA order.
         let bgra: Vec<u8> = (0..9).flat_map(|_| [0u8, 135, 10, 255]).collect();
         assert_eq!(green_pixels(&bgra, true), (true, 9));
+    }
+
+    /// Presents `source` to `surface` and waits until the GPU has drawn it.
+    fn present_and_wait(metal: &Metal, queue: &Queue, surface: &Surface, source: &Texture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !metal.try_present(queue, surface, source).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "no drawable");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let cb = queue.0.commandBuffer().unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// A PNG of `w` by `h` RGB pixels (stored deflate blocks: no compressor needed).
+    fn write_png(path: &std::path::Path, w: usize, h: usize, rgb: &[u8]) {
+        fn crc(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body: Vec<u8> = kind.iter().chain(data).copied().collect();
+            out.extend(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for row in rgb.chunks(w * 3) {
+            raw.push(0);
+            raw.extend(row);
+        }
+        assert_eq!(raw.len(), (w * 3 + 1) * h);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut z = vec![0x78, 0x01];
+        let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (i, blk) in blocks.iter().enumerate() {
+            z.push(u8::from(i + 1 == blocks.len()));
+            z.extend((blk.len() as u16).to_le_bytes());
+            z.extend((!(blk.len() as u16)).to_le_bytes());
+            z.extend(*blk);
+        }
+        z.extend((b << 16 | a).to_be_bytes());
+        let mut ihdr = Vec::new();
+        ihdr.extend((w as u32).to_be_bytes());
+        ihdr.extend((h as u32).to_be_bytes());
+        ihdr.extend([8, 2, 0, 0, 0]);
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z);
+        chunk(&mut out, b"IEND", &[]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn the_loading_picture_is_fitted_over_black_with_the_bar_over_it() {
+        let Ok(metal) = Metal::new() else { return };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/loading-image-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2 by 2: red, green / blue, yellow.
+        let png = dir.join("quadrants.png");
+        write_png(&png, 2, 2, &[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        let (w, h) = (320usize, 180usize);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&source, 0, 0, &[200u8, 200, 200, 255].repeat(w * h), w * 4, 0);
+        let frame = LoadingFrame { progress: Some(0.5), seconds: 0.0, files: 0, shaders: (0, 0) };
+        ensure_loading_image(&metal, &surface, Some(&png));
+        metal.set_loading(&surface, Some(frame));
+        present_and_wait(&metal, &queue, &surface, &source);
+        let (_, _, bgra) = surface.read_last().unwrap();
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            [bgra[i + 2], bgra[i + 1], bgra[i]]
+        };
+        let near = |p: [u8; 3], want: [u8; 3]| p.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 3);
+        // The picture is a 180 by 180 square, x from 70 to 250; a quadrant is 90 pixels.
+        assert!(near(at(115, 45), [255, 0, 0]), "{:?}", at(115, 45));
+        assert!(near(at(205, 45), [0, 255, 0]), "{:?}", at(205, 45));
+        assert!(near(at(115, 135), [0, 0, 255]), "{:?}", at(115, 135));
+        assert!(near(at(205, 135), [255, 255, 0]), "{:?}", at(205, 135));
+        // Bars of black each side: the title's grey is gone.
+        assert_eq!(at(10, 90), [0, 0, 0]);
+        assert_eq!(at(310, 90), [0, 0, 0]);
+        // The filled half of the bar is lit, near the bottom.
+        let rects = crate::overlay::layout_at(w as f32, h as f32, &frame, crate::overlay::OVER_IMAGE);
+        let fill = rects[1];
+        assert!(fill.y0 > h as f32 * 0.8);
+        let lit = at(((fill.x0 + fill.x1) / 2.0) as usize, ((fill.y0 + fill.y1) / 2.0) as usize);
+        assert!(lit.iter().all(|&c| c > 180), "{lit:?}");
+        // A picture that is not there: the indicator as before, over the title's image.
+        let bare = metal.create_surface(layer.as_ptr()).unwrap();
+        ensure_loading_image(&metal, &bare, Some(&dir.join("absent.png")));
+        metal.set_loading(&bare, Some(frame));
+        present_and_wait(&metal, &queue, &bare, &source);
+        let (_, _, bgra) = bare.read_last().unwrap();
+        let i = (10 * w + 10) * 4;
+        assert_eq!([bgra[i + 2], bgra[i + 1], bgra[i]], [200, 200, 200]);
+    }
+
+    #[test]
+    fn the_loading_indicator_draws_over_the_title_image_and_nowhere_else() {
+        let Ok(metal) = Metal::new() else { return };
+        let (w, h) = (320usize, 180usize);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        // A title frame that holds nothing: near black, so an untouched pixel is told apart.
+        let title = [8u8, 16, 24, 255];
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&source, 0, 0, &title.repeat(w * h), w * 4, 0);
+        let frame = LoadingFrame { progress: Some(0.5), seconds: 0.0, files: 1_234, shaders: (480, 21_600) };
+        // No picture, whatever file the machine has at the default path.
+        ensure_loading_image(&metal, &surface, Some(std::path::Path::new("/nonexistent/loading.png")));
+        metal.set_loading(&surface, Some(frame));
+        present_and_wait(&metal, &queue, &surface, &source);
+        let (rw, rh, bgra) = surface.read_last().unwrap();
+        assert_eq!((rw, rh), (w, h));
+        let at = |x: f32, y: f32| {
+            let i = (y as usize * w + x as usize) * 4;
+            [bgra[i + 2], bgra[i + 1], bgra[i], bgra[i + 3]]
+        };
+        let rects = crate::overlay::layout(w as f32, h as f32, &frame);
+        let (track, fill) = (rects[0], rects[1]);
+        // The filled half of the bar is lit, the rest of the track is dark grey.
+        let lit = at((fill.x0 + fill.x1) / 2.0, (fill.y0 + fill.y1) / 2.0);
+        assert!(lit[..3].iter().all(|&c| c > 180), "{lit:?}");
+        let rest = at((fill.x1 + track.x1) / 2.0, (track.y0 + track.y1) / 2.0);
+        assert!(rest[..3].iter().all(|&c| (30..60).contains(&c)), "{rest:?}");
+        // Text was drawn: some pixel above the bar is lit.
+        let text = rects.iter().skip(2).filter(|r| r.y1 <= track.y0).count();
+        assert!(text > 0);
+        // Every pixel away from the indicator's rectangles is the title's, unchanged.
+        let near = |x: f32, y: f32| rects.iter().any(|r| x >= r.x0 - 1.0 && x < r.x1 + 1.0 && y >= r.y0 - 1.0 && y < r.y1 + 1.0);
+        let mut checked = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+                if near(cx, cy) {
+                    continue;
+                }
+                assert_eq!(at(x as f32, y as f32), title, "pixel {x},{y}");
+                checked += 1;
+            }
+        }
+        assert!(checked > w * h * 9 / 10, "{checked}");
+        // Turned off: the title's image alone, everywhere.
+        metal.set_loading(&surface, None);
+        present_and_wait(&metal, &queue, &surface, &source);
+        let (_, _, bgra) = surface.read_last().unwrap();
+        assert!(bgra.as_chunks::<4>().0.iter().all(|p| *p == [24, 16, 8, 255]));
+        assert_eq!(surface.frames(), 2);
+    }
+
+    #[test]
+    fn the_statistics_overlay_lights_its_text_darkens_its_backing_and_leaves_the_rest() {
+        let Ok(metal) = Metal::new() else { return };
+        let (w, h) = (1280usize, 720usize);
+        let layer = metal.create_layer(w, h);
+        let surface = metal.create_surface(layer.as_ptr()).unwrap();
+        let queue = metal.create_queue().unwrap();
+        // A synthetic picture: every pixel its own mid-range colour.
+        let px = |x: usize, y: usize| [(60 + x % 120) as u8, (60 + y % 120) as u8, 128u8, 255u8];
+        let image: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| px(x, y))).collect();
+        let source = metal.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, w, h)).unwrap();
+        metal.upload_texture(&source, 0, 0, &image, w * 4, 0);
+        let read = |surface: &Surface| {
+            let (_, _, bgra) = surface.read_last().unwrap();
+            move |x: usize, y: usize| {
+                let i = (y * w + x) * 4;
+                [bgra[i + 2], bgra[i + 1], bgra[i], bgra[i + 3]]
+            }
+        };
+        // Off by default: the picture alone.
+        present_and_wait(&metal, &queue, &surface, &source);
+        let at = read(&surface);
+        assert!((0..h).all(|y| (0..w).all(|x| at(x, y) == px(x, y))));
+        let lines: Vec<String> = ["FPS 29.8  33.6 MS  SLOWEST 48.1 MS  FRAME 12,345", "CPU 4.1 CORES (TITLE 2.9 HOST 1.2)  87 THREADS", "MEM 9.1 GIB FOOTPRINT  8.7 GIB RESIDENT"].map(String::from).to_vec();
+        let started = std::time::Instant::now();
+        let rects = crate::overlay::hud(w as f32, h as f32, &lines);
+        let laid_out = started.elapsed();
+        metal.set_hud(&surface, Some(Arc::new(HudText { version: 1, lines: lines.clone() })));
+        present_and_wait(&metal, &queue, &surface, &source);
+        let at = read(&surface);
+        let back = rects[0];
+        let inside = |x: usize, y: usize, r: &crate::overlay::Rect| {
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            cx >= r.x0 && cx < r.x1 && cy >= r.y0 && cy < r.y1
+        };
+        let (mut lit, mut dark) = (0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                let (got, was) = (at(x, y), px(x, y));
+                if !inside(x, y, &back) {
+                    assert_eq!(got, was, "pixel {x},{y} outside the overlay");
+                } else if rects[1..].iter().any(|r| inside(x, y, r)) {
+                    assert!(got[..3].iter().all(|&c| c > 200), "text pixel {x},{y}: {got:?}");
+                    lit += 1;
+                } else {
+                    // The backing: the picture at about 38% of its value.
+                    for c in 0..3 {
+                        let want = f32::from(was[c]) * 0.38;
+                        assert!((f32::from(got[c]) - want).abs() <= 2.0, "backing pixel {x},{y}: {got:?} over {was:?}");
+                    }
+                    dark += 1;
+                }
+            }
+        }
+        assert!(lit > 1000 && dark > lit, "{lit} lit, {dark} dark");
+        // Its cost on the present path: frames with the overlay against frames without, the
+        // layout (once a text and size) apart.
+        let time = |n: u32| {
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                present_and_wait(&metal, &queue, &surface, &source);
+            }
+            started.elapsed() / n
+        };
+        let with = time(30);
+        metal.set_hud(&surface, None);
+        let without = time(30);
+        eprintln!("statistics overlay: layout {laid_out:?} ({} rectangles); a present and wait {with:?} with it, {without:?} without", rects.len());
+        assert!(laid_out < std::time::Duration::from_millis(5), "{laid_out:?}");
+        let at = read(&surface);
+        assert!((0..h).all(|y| (0..w).all(|x| at(x, y) == px(x, y))), "turned off");
     }
 
     #[test]

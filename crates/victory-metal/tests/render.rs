@@ -95,6 +95,9 @@ impl<'a> Scene<'a> {
                 address: [Address::Clamp; 3],
                 border_color: BorderColor::TransparentBlack,
                 max_anisotropy: 1,
+                compare: None,
+                lod_min: 0.0,
+                lod_max: f32::MAX,
             })
             .unwrap();
         let res = m.create_heap(HeapKind::Resource, 8).unwrap();
@@ -136,6 +139,7 @@ impl<'a> Scene<'a> {
             call,
             indirect: None,
             count: None,
+            rects: None,
         }
     }
 
@@ -277,6 +281,9 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
             address: [Address::Clamp; 3],
             border_color: BorderColor::TransparentBlack,
             max_anisotropy: 1,
+            compare: None,
+            lod_min: 0.0,
+            lod_max: f32::MAX,
         })
         .unwrap();
     m.write_sampler(&s.smp, 1, &sm, 0.0);
@@ -293,6 +300,7 @@ fn indexed_draw_with_depth_test_and_depth_sampling() {
         },
         groups: [W / 4, W / 4, 1],
         threads_per_group: [4, 4, 1],
+        barrier: true,
         indirect: None,
         count: None,
     }];
@@ -635,6 +643,7 @@ fn a_target_drawn_in_one_pass_is_sampled_by_the_next() {
             call,
             indirect: None,
             count: None,
+            rects: None,
         };
         let second = Pass::Render(RenderPass {
             color: vec![ColorTarget {
@@ -752,6 +761,7 @@ fn heap_sampled(m: &Metal, ps: &str, index: usize, sampler: [u32; 10]) -> [u8; 4
         call,
         indirect: None,
         count: None,
+        rects: None,
     };
     let second = Pass::Render(RenderPass {
         color: vec![ColorTarget {

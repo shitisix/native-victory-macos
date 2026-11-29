@@ -150,7 +150,7 @@ undocumented LLVM dialect), and every shader path would be tested again.
 **Recommendation: A first, B later and narrowly.** The DXIL emitter is the product of a long effort and
 is tested; MSC takes it as it is. Prototype results:
 
-- The whole cached GTA VI corpus converts except the compute shaders that ask for wave64 (next section:
+- The whole cached the game corpus converts except the compute shaders that ask for wave64 (next section:
   "Shader corpus"). Every converted library loads in Metal and builds its pipeline state.
 - An end-to-end shader (HLSL compiled to DXIL by dxc, `cs_6_0`, root signature `RootConstants(2),
   SRV(t0), UAV(u0)`) converted and ran over a `bytesNoCopy` buffer: root SRV and UAV are 64-bit GPU
@@ -233,7 +233,7 @@ DXBC digest and length, across the cache's builds), converts it and builds the p
 allows. It prints counts only, writes nothing but stats (optionally a list of failing hashes with `--fails`)
 and keeps no shader or converted output. Run on the cache of the Wine prefix
 (`target/wineprefix-play/.../victory/cache/shaders`, written by earlier runs and warm-ups: 29 614 entries
-from 12 translator builds; GTA VI was not launched). That is every shader the title has asked for so far,
+from 12 translator builds; the game was not launched). That is every shader the title has asked for so far,
 not necessarily the whole game. Entries are the Wine-flavoured translation (view marks, atomic locks,
 narrow waves where those options were on), which is what the host would be given today.
 
@@ -323,7 +323,7 @@ title-facing COM objects stay; what they call changes:
 
 | victory-gpu | calls on the backend |
 |---|---|
-| `host.rs` device and queues; `queue::create` (`ID3D12CommandQueue`, a per-type queue: direct, compute, copy) | `create_queue` per title queue (GTA VI's four compute queues become four Metal queues) |
+| `host.rs` device and queues; `queue::create` (`ID3D12CommandQueue`, a per-type queue: direct, compute, copy) | `create_queue` per title queue (the game's four compute queues become four Metal queues) |
 | `fence::create`; `Fence` value | `create_fence(initial)` next to the `Fence` struct; the title may still read the value from memory, so the struct keeps its own atomic and the shared event is the GPU-visible twin |
 | `fence::signal` (CPU), `fence::set` | `signal`; waiters (`SetEventOnCompletion`) become `completed` plus a `notifyListener`, or `wait` on a helper thread, instead of the event list polled by `pump_held` |
 | `ExecuteCommandLists` in `queue.rs`, and `hold.rs` for a wait the GPU cannot express (`Wait32BitValueX` on memory) | `submit`: GPU fence waits and signals go into the `Submission`; only memory-value waits remain host-side holds |
@@ -371,6 +371,7 @@ not needed to build:
 | Entry | gpuVA | textureViewID | metadata |
 |---|---|---|---|
 | raw buffer SRV/UAV | buffer GPU address (title address + delta) | 0 | size in bytes (low 32 bits) |
+| typed / 4–16 B structured buffer SRV/UAV | buffer GPU address (title address + delta) | `MTLTextureTypeTextureBuffer` `gpuResourceID` | size in bytes (low 32 bits) |
 | texture SRV/UAV | 0 | `MTLTexture.gpuResourceID` | `f32` bits of min LOD clamp (low 32 bits) |
 | sampler | `MTLSamplerState.gpuResourceID` | 0 | `f32` bits of LOD bias |
 
@@ -378,8 +379,7 @@ A root descriptor table is the **GPU address of its first entry** in the top-lev
 (`heap_address(heap, i)` pushed with `RootArgs::address`, like a root view); `DescriptorTable(SRV(t0),
 UAV(u0))` is two adjacent entries and a second `DescriptorTable(Sampler(s0))` points into the sampler
 heap. The heaps are also bound at slots 0 and 1 for shaders that index `ResourceDescriptorHeap[i]`, for
-every stage (`victory-gpu`'s `native::heap_tests` draw with vertex, mesh and pixel shaders that do). Typed buffer views (`IRBufferView.textureBufferView`, buffers read as
-`Buffer<T>`) are not written yet.
+every stage (`victory-gpu`'s `native::heap_tests` draw with vertex, mesh and pixel shaders that do). Typed buffer views and 4-, 8-, and 16-byte structured buffer views (`Metal::write_typed_buffer`) populate both `gpuVA` and `textureViewID` (`MTLTextureTypeTextureBuffer` over the pool `MTLBuffer`), while keeping only the pool `MTLBuffer` in `alloc_counts` / `MTLResidencySet`.
 
 Proven by `srv_and_uav_through_a_descriptor_table` (a compute shader reads an SRV and writes a UAV, both
 zero-copy buffers, through a table at heap entry 5; then entry 5 is rewritten to point elsewhere and the
@@ -407,7 +407,7 @@ The 32 GiB line is a guess, not a measurement: the world's heap set holds 17 to 
 on the frame line), more than all the memory of a 16 or 18 GB Mac, and no such Mac has run it yet;
 the process's footprint was the same either way on 48 GB, so it may well be safe, and `heap` is there
 to find out. The choice is logged once at start-up (`metal: residency of what descriptor heaps name`,
-with the mode, the Mac's memory and the switch). In GTA VI's world the heap names about 37,000
+with the mode, the Mac's memory and the switch). In the game's world the heap names about 37,000
 allocations (130,000 entries), and the kernel took about 155 ms to take that list for each render pass
 that draws (10 ms for a compute pass), whatever the pass's shaders, with the GPU idle. Measured with
 each pass in its own command buffer: 164 drawing passes, 0.153 s each between the kernel taking the
@@ -735,3 +735,22 @@ Verified: unit tests with synthetic programs (`emit/wave32_tests.rs`); the lower
 `metal-shaderconverter` (no IRError 6). Not measured: the 528 corpus shaders (the cache holds translated DXIL,
 not console shaders; re-translate with the option to count). Not run on the GPU: the compute backend has no
 descriptor heaps or root signatures for translator output yet.
+
+## Wave64 compute as unaware 32-lane waves (`VICTORY_WAVE_MODE`, experiment)
+
+Off by default. `VICTORY_WAVE_MODE=d3dmetal` translates every program as the D3D12 host does
+(`narrow_waves`, no `wave32_host`), with `Options::wave64_as_wave32`: where a wave64 compute program
+would declare `WaveSize(64)` (DXIL entry property tag 11, and the PSV0 minimum and maximum wave lane
+counts) it declares 32, which the converter accepts; `WaveSize(64)` is refused with
+`IRErrorCodeUnsupportedWaveSize` ("Wave size is not supported. Must be 32."). The converter lowers DXIL wave
+operations to Metal's SIMD-group functions, and a 1-D threadgroup's SIMD groups are 32 consecutive threads, so
+a console wave (64 consecutive thread ids) is two host waves that know nothing of each other.
+`VICTORY_WAVE_MODE=fallback` keeps the halves (`wave32_host`) and translates again this way only the
+compute programs the halves refuse.
+
+Exact: thread ids, LDS passed between lanes of one console wave where `narrow_waves` places a group barrier
+(a group of one console wave whose LDS needs a barrier where none can be placed is refused), and everything
+per lane. Per 32 lanes by design (the console saw 64): ballots and counts of lanes, `v_readfirstlane`,
+`v_readlane`, `v_mbcnt` (lanes 32 to 63 are 0 to 31), whole-wave reductions and prefix sums, `ds_bpermute`
+across the halves, `s_*_saveexec` masks and EXEC tests of the other half, and one `ds_append` per host wave.
+GPU tests: `native::wave_mode_tests`.

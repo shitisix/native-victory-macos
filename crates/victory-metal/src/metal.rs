@@ -23,11 +23,13 @@ pub struct Metal {
     /// off = named by the encoders that use them.
     pub(crate) pool_sets: bool,
     /// The set of the title's pool buffers, made when the first one is.
-    pool_set: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pool_set: victory_platform::shared::Shared<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
     /// What the encoders did to make buffers resident, for the tests and the frame line.
-    pub(crate) counts: std::cell::Cell<ResidencyCounts>,
+    pub(crate) counts: victory_platform::shared::Atom<ResidencyCounts>,
+    /// [`ResidencyCounts::use_resource`], kept apart (counted at every buffer an encoder names).
+    pub(crate) use_resource: std::sync::atomic::AtomicU64,
     /// Compiled pipelines kept across runs, opened at the first pipeline (when the cache folder is set).
-    pub(crate) archive: std::cell::OnceCell<Option<std::sync::Arc<crate::archive::Archive>>>,
+    pub(crate) archive: std::sync::OnceLock<Option<std::sync::Arc<crate::archive::Archive>>>,
     /// Compute pipelines being made on threads of their own (`create_compute_pipeline_within`),
     /// by their DXIL and layout.
     compiling: Compiling<Result<ComputeState, String>>,
@@ -35,24 +37,54 @@ pub struct Metal {
     pub(crate) compiling_render: Compiling<Result<(crate::gfx::RenderState, Option<MTLSize>), String>>,
     /// `VICTORY_TRACE_GPU_FAILS`: label command buffers and encoders, report failures with them.
     pub(crate) trace_fails: bool,
+    /// `VICTORY_TRACE_SLOW_GPU=<ms>`: a command buffer that runs on the GPU at least that long is
+    /// logged with its passes (compute programs and their group counts, render passes' draws).
+    pub(crate) slow_gpu: Option<f64>,
+    /// The most passes of a submission in one command buffer (`VICTORY_PASSES_PER_BUFFER`;
+    /// default 0: no limit).
+    pub(crate) passes_per_buffer: usize,
+    /// Command buffers `submit_passes` committed.
+    pub(crate) committed: victory_platform::shared::Counter,
     /// Pipeline state pointer to name, kept only when tracing.
-    pub(crate) trace_enc: std::cell::RefCell<Vec<String>>,
-    pub(crate) pipe_names: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    pub(crate) trace_enc: victory_platform::shared::Shared<Vec<String>>,
+    pub(crate) pipe_names: victory_platform::shared::Shared<std::collections::HashMap<usize, String>>,
     /// The kernel that gates `ExecuteIndirect` records by a count (`gfx.rs`), made at first use.
     pub(crate) gate:
-        std::cell::OnceCell<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+        std::sync::OnceLock<Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String>>,
+    /// The kernels that rewrite indirect rectangle-list records (`gfx.rs`, `RECTS`): the record,
+    /// and the gather of an indexed one's vertices. Made at first use.
+    #[allow(clippy::type_complexity)]
+    pub(crate) rects: std::sync::OnceLock<
+        Result<[Retained<ProtocolObject<dyn MTLComputePipelineState>>; 2], String>,
+    >,
+    /// The kernels of unordered-access clears (`gfx.rs`, `UAV_CLEAR`): a 2D, 2D array and 3D
+    /// texture each of float, uint and int texels, then the buffer pattern fill. Made at first use.
+    #[allow(clippy::type_complexity)]
+    pub(crate) uav_clear: std::sync::OnceLock<
+        Result<Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>, String>,
+    >,
+    /// Indirect records bounded on the GPU before they run (`indirect.rs`).
+    pub(crate) indirect: crate::indirect::Sanitizer,
+    /// The estimate of the indirect light (`ambient.rs`).
+    pub(crate) ambient: crate::ambient::Ambient,
     /// Every sampler made, by descriptor: a heap entry holds only the sampler's ID, which Metal
     /// hands to a new sampler once the old one is freed. Few distinct descriptors exist.
     #[allow(clippy::type_complexity)]
-    pub(crate) samplers: std::cell::RefCell<
+    pub(crate) samplers: victory_platform::shared::Shared<
         Vec<(crate::resources::SamplerDesc, Retained<ProtocolObject<dyn MTLSamplerState>>)>,
     >,
 }
 
+/// The most passes of a submission in one command buffer unless `VICTORY_PASSES_PER_BUFFER` says
+/// otherwise: no limit (0), the whole submission in one, until other Macs than the one it was
+/// measured on (an M4 Pro) have run the split. 1 is the safest value there; see
+/// docs/native-host.md.
+const PASSES_PER_BUFFER: usize = 0;
+
 type ComputeState = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 /// Pipelines a `pipeline-compile` thread is making or has made, by what they are made of.
 pub(crate) type Compiling<T> =
-    std::cell::RefCell<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
+    victory_platform::shared::Shared<std::collections::HashMap<[u8; 32], std::sync::mpsc::Receiver<crate::archive::Sendable<T>>>>;
 
 /// Seconds since the first `Metal::new` (about process start), for the failure trace.
 pub(crate) fn since_start() -> f64 {
@@ -81,19 +113,47 @@ pub struct ResidencyCounts {
 }
 
 impl Metal {
+    /// Starts an Xcode GPU capture of this device into the document `path` (a `.gputrace`
+    /// folder; it must not exist yet). Needs `MTL_CAPTURE_ENABLED=1` in the environment.
+    pub fn start_gpu_capture(&self, path: &std::path::Path) -> Result<(), String> {
+        use objc2_foundation::NSString;
+        // SAFETY: the shared manager is a process-wide object.
+        let manager = unsafe { MTLCaptureManager::sharedCaptureManager() };
+        if !manager.supportsDestination(MTLCaptureDestination::GPUTraceDocument) {
+            return Err("GPU trace documents are not supported here: run with MTL_CAPTURE_ENABLED=1".into());
+        }
+        let d = MTLCaptureDescriptor::new();
+        // SAFETY: the device is the capture object a descriptor takes.
+        unsafe { d.setCaptureObject(Some(&*(&*self.dev as *const ProtocolObject<dyn MTLDevice> as *const objc2::runtime::AnyObject))) };
+        d.setDestination(MTLCaptureDestination::GPUTraceDocument);
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        d.setOutputURL(Some(&url));
+        manager.startCaptureWithDescriptor_error(&d).map_err(|e| e.localizedDescription().to_string())
+    }
+
+    /// Ends the capture; the document is complete when this returns.
+    pub fn stop_gpu_capture(&self) {
+        // SAFETY: as above.
+        let manager = unsafe { MTLCaptureManager::sharedCaptureManager() };
+        manager.stopCapture();
+    }
+
     /// Whether residency sets are in use (macOS 15 and later, unless switched off).
     pub fn residency_sets(&self) -> bool {
         self.residency_sets
     }
 
     pub fn residency_counts(&self) -> ResidencyCounts {
-        self.counts.get()
+        let mut c = self.counts.get();
+        c.use_resource += self.use_resource.load(std::sync::atomic::Ordering::Relaxed);
+        c
     }
 
     pub(crate) fn count(&self, f: impl FnOnce(&mut ResidencyCounts)) {
-        let mut c = self.counts.get();
-        f(&mut c);
-        self.counts.set(c);
+        self.counts.update(|mut c| {
+            f(&mut c);
+            c
+        });
     }
 }
 
@@ -104,13 +164,13 @@ pub struct Queue(
     pub(crate) Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Whether the host orders its work: residency sets are in use (the heaps' own, and the
     /// pool's once it was added to the queue).
-    pub(crate) std::cell::Cell<bool>,
+    pub(crate) victory_platform::shared::Flag,
     /// With sets, encoders no longer name what they reach through a heap or by address, and
     /// Metal's hazard tracking cannot see those accesses: command buffers wait for the one before
     /// through this event (and encoders within one through a fence), counted by `.3`.
     /// A shared event, so that a command buffer the GPU fails can still be paid on the CPU.
     pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>,
-    pub(crate) std::cell::Cell<u64>,
+    pub(crate) victory_platform::shared::Counter,
 );
 pub struct Fence(pub(crate) Retained<ProtocolObject<dyn MTLSharedEvent>>);
 pub struct Pipeline(
@@ -124,7 +184,10 @@ pub struct Buffer {
     pub(crate) buf: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub(crate) base: *const u8,
     /// The residency set it is in (so that dropping it leaves the set).
-    pub(crate) resident: std::cell::RefCell<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    pub(crate) resident: victory_platform::shared::Shared<Option<Retained<ProtocolObject<dyn MTLResidencySet>>>>,
+    /// Whether `resident` holds a set, read without its lock (every encoder asks, for every
+    /// buffer it names).
+    pub(crate) in_set: victory_platform::shared::Flag,
 }
 
 impl Drop for Buffer {
@@ -138,7 +201,7 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub(crate) fn is_resident(&self) -> bool {
-        self.resident.borrow().is_some()
+        self.in_set.get()
     }
 }
 
@@ -162,7 +225,7 @@ fn physical_memory() -> u64 {
 ///
 /// What a descriptor heap names is resident through the heap's own set, given to each command
 /// buffer that uses the heap, so residency follows the frame. Naming it to every encoder with
-/// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in GTA VI's
+/// `useResource` instead (`0`) cost the kernel about 155 ms per drawing render pass in the game's
 /// world, whose heap names 37,000 allocations. The title's pool buffers stay named by the
 /// encoders that use them: in a set on the queue (`1`) all of title memory (about 6.7 GB) is
 /// resident for the whole process, which on an 18 GB Mac preceded
@@ -194,6 +257,16 @@ impl Metal {
     /// shader pipeline creation returns the load error instead of panicking.
     pub fn new() -> Result<Metal, String> {
         let dev = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
+        if victory_platform::frame::enabled() {
+            static DEVICE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            // Kept for the process: the frame profiler reads its allocated size each frame.
+            DEVICE.get_or_init(|| Retained::into_raw(dev.clone()) as usize);
+            victory_platform::frame::set_gpu_allocated(|| {
+                let Some(&d) = DEVICE.get() else { return 0 };
+                // SAFETY: the device retained above, never released.
+                unsafe { &*(d as *const ProtocolObject<dyn MTLDevice>) }.currentAllocatedSize() as u64
+            });
+        }
         let asked = std::env::var("VICTORY_METAL_RESIDENCY_SETS").ok();
         let memory = physical_memory();
         let (residency_sets, pool_sets) = residency_mode(asked.as_deref(), sets_supported(&dev), memory);
@@ -216,6 +289,7 @@ impl Metal {
         if dev.respondsToSelector(objc2::sel!(setShouldMaximizeConcurrentCompilation:)) {
             dev.setShouldMaximizeConcurrentCompilation(true);
         }
+        let indirect = crate::indirect::Sanitizer::new(&dev);
         Ok(Metal {
             dev,
             msc: Msc::try_open_default().map(std::sync::Arc::new),
@@ -223,6 +297,7 @@ impl Metal {
             pool_sets,
             pool_set: Default::default(),
             counts: Default::default(),
+            use_resource: Default::default(),
             archive: Default::default(),
             compiling: Default::default(),
             compiling_render: Default::default(),
@@ -230,9 +305,19 @@ impl Metal {
                 since_start();
                 std::env::var_os("VICTORY_TRACE_GPU_FAILS").is_some()
             },
+            slow_gpu: std::env::var("VICTORY_TRACE_SLOW_GPU").ok().and_then(|v| v.parse().ok()),
+            passes_per_buffer: std::env::var("VICTORY_PASSES_PER_BUFFER")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(PASSES_PER_BUFFER),
+            committed: Default::default(),
             pipe_names: Default::default(),
             trace_enc: Default::default(),
             gate: Default::default(),
+            rects: Default::default(),
+            uav_clear: Default::default(),
+            indirect,
+            ambient: Default::default(),
             samplers: Default::default(),
         })
     }
@@ -249,6 +334,17 @@ impl Metal {
     /// The pipeline archive, if the cache is on.
     pub(crate) fn archive(&self) -> Option<&std::sync::Arc<crate::archive::Archive>> {
         self.archive.get_or_init(|| crate::archive::Archive::open(&self.dev)).as_ref()
+    }
+
+    /// At most `n` passes of a submission in one command buffer (0: no limit).
+    pub fn with_passes_per_buffer(mut self, n: usize) -> Metal {
+        self.passes_per_buffer = n;
+        self
+    }
+
+    /// Command buffers committed for submissions so far.
+    pub fn command_buffers(&self) -> u64 {
+        self.committed.get()
     }
 
     /// All residency through `MTLResidencySet` (`true`: the heaps' sets and the pool's on the
@@ -270,6 +366,16 @@ impl Metal {
     /// resident at once, in bytes (`recommendedMaxWorkingSetSize`).
     pub fn recommended_working_set(&self) -> u64 {
         self.dev.recommendedMaxWorkingSetSize()
+    }
+
+    /// The longest buffer this device makes (`maxBufferLength`).
+    pub fn max_buffer_length(&self) -> u64 {
+        self.dev.maxBufferLength() as u64
+    }
+
+    /// GPU memory this device has allocated, in bytes (`currentAllocatedSize`).
+    pub fn allocated(&self) -> u64 {
+        self.dev.currentAllocatedSize() as u64
     }
 }
 
@@ -299,7 +405,7 @@ static JOBS: (std::sync::Mutex<Vec<Job>>, std::sync::Condvar) = (std::sync::Mute
 fn compile_later(job: Job) {
     static THREADS: std::sync::Once = std::sync::Once::new();
     THREADS.call_once(|| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+        for _ in 0..victory_platform::cpu::parallelism().unwrap_or(4) {
             let _ = std::thread::Builder::new().name("pipeline-compile".into()).spawn(|| {
                 loop {
                     let mut jobs = JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -355,6 +461,41 @@ fn compile_key(dxil: &[u8], layout: Option<&RootLayout>) -> [u8; 32] {
     *blake3::Hasher::new().update(dxil).update(format!("{layout:?}").as_bytes()).finalize().as_bytes()
 }
 
+/// Makes pipeline states off the title's threads, as a run makes them (converted through the
+/// library cache, then from the archive or compiled and added to it), for a list of pipelines an
+/// earlier run made (`victory_gpu::native::pipeline_list`). One per thread.
+pub struct PipelineBuilder(Compiler);
+
+impl Metal {
+    pub fn pipeline_builder(&self) -> Result<PipelineBuilder, String> {
+        self.compiler().map(PipelineBuilder)
+    }
+}
+
+/// Runs `f` in an autorelease pool (a thread of the caller's that makes Metal objects).
+pub fn autoreleased<R>(f: impl FnOnce() -> R) -> R {
+    objc2::rc::autoreleasepool(|_| f())
+}
+
+impl PipelineBuilder {
+    /// The compute pipeline of `dxil` laid out as `layout`.
+    pub fn compute(&self, dxil: &[u8], layout: Option<&RootLayout>) -> Result<(), String> {
+        self.0.compute(dxil, layout).map(drop)
+    }
+
+    /// The render (or mesh) pipeline `d` describes.
+    pub fn render(&self, d: &crate::resources::RenderPipelineDesc<'_>) -> Result<(), String> {
+        self.0.render(d).map(drop)
+    }
+
+    /// Writes the archive to its file now (a run writes it every few seconds and at its end).
+    pub fn save(&self) {
+        if let Some(a) = &self.0.archive {
+            a.save();
+        }
+    }
+}
+
 pub(crate) struct Compiler {
     pub(crate) dev: Dev,
     pub(crate) msc: std::sync::Arc<Msc>,
@@ -372,7 +513,7 @@ impl Compiler {
         if crate::disk::crashed(crash_key.as_bytes()) {
             return Err("Metal's compiler crashed on it on an earlier run".into());
         }
-        let (_, lib) = self.msc.convert_with(dxil, None, layout, false).map_err(|e| e.to_string())?;
+        let (_, lib) = self.msc.convert_with(dxil, None, layout, false, 0).map_err(|e| e.to_string())?;
         let l = load_library(&self.dev, &lib)?;
         let name = l
             .functionNames()
@@ -402,13 +543,17 @@ impl ComputeBackend for Metal {
         // With the heaps' sets alone the host orders the queue's work from the start; with the
         // pool's set too, from when that set joins the queue (`make_resident`).
         let ordered = self.residency_sets && !self.pool_sets;
-        Ok(Queue(q, std::cell::Cell::new(ordered), order, std::cell::Cell::new(0)))
+        Ok(Queue(q, victory_platform::shared::Flag::new(ordered), order, victory_platform::shared::Counter::new(0)))
     }
 
     fn create_fence(&self, initial: u64) -> Result<Fence, String> {
         let e = self.dev.newSharedEvent().ok_or("newSharedEvent failed")?;
         e.setSignaledValue(initial);
         Ok(Fence(e))
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.dev.currentAllocatedSize() as u64
     }
 
     fn wrap_title_memory(&self, ptr: *mut u8, len: usize) -> Result<Buffer, String> {
@@ -428,6 +573,7 @@ impl ComputeBackend for Metal {
             buf,
             base: ptr,
             resident: Default::default(),
+            in_set: Default::default(),
         })
     }
 
@@ -441,6 +587,7 @@ impl ComputeBackend for Metal {
             buf,
             base,
             resident: Default::default(),
+            in_set: Default::default(),
         };
         Ok((buffer, base))
     }
@@ -467,6 +614,7 @@ impl ComputeBackend for Metal {
         for b in buffers.iter().filter(|b| !b.is_resident()) {
             set.addAllocation(ProtocolObject::from_ref(&*b.buf));
             *b.resident.borrow_mut() = Some(set.clone());
+            b.in_set.set(true);
             self.count(|c| c.added += 1);
             joined = true;
         }
@@ -485,7 +633,7 @@ impl ComputeBackend for Metal {
     }
 
     fn name_pipeline(&self, p: &Pipeline, name: &str) {
-        if self.trace_fails {
+        if self.trace_fails || self.slow_gpu.is_some() || crate::gputrace::on() {
             let key = Retained::as_ptr(&p.0) as *const u8 as usize;
             self.pipe_names.borrow_mut().insert(key, name.to_string());
         }
@@ -614,6 +762,7 @@ mod tests {
             heaps: Default::default(),
             groups: [N / 64, 1, 1],
             threads_per_group: [64, 1, 1],
+            barrier: true,
             indirect: None,
             count: None,
         }
@@ -795,3 +944,22 @@ mod tests {
         assert!(m.compiling.borrow().is_empty());
     }
 }
+
+// SAFETY (`VICTORY_PARALLEL_LISTS`: several threads prepare and encode one execution's lists):
+// Metal's devices, queues, events, resources (buffers, textures, heaps, residency sets) and
+// pipeline states may be used from any thread; command buffers and encoders are not shared (each
+// is made and filled on one thread). The mutable state of these types is behind `Shared`, `Atom`
+// or `OnceLock`. Their raw pointers are buffer contents: writes through them are ordered by the
+// host (one writer per heap entry, title memory the GPU reads).
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+unsafe impl Send for crate::gfx::Texture {}
+unsafe impl Sync for crate::gfx::Texture {}
+unsafe impl Send for crate::gfx::Heap {}
+unsafe impl Sync for crate::gfx::Heap {}
+unsafe impl Send for crate::gfx::RenderPipeline {}
+unsafe impl Sync for crate::gfx::RenderPipeline {}
+unsafe impl Send for crate::gfx::StaticSamplers {}
+unsafe impl Sync for crate::gfx::StaticSamplers {}
+unsafe impl Send for Metal {}
+unsafe impl Sync for Metal {}

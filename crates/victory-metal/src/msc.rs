@@ -22,6 +22,7 @@ type MakeSignature = unsafe extern "C" fn(*const Descriptor, *mut *mut c_void) -
 type SetSignature = unsafe extern "C" fn(*mut c_void, *const c_void);
 type SetFlags = unsafe extern "C" fn(*mut c_void, u32);
 type SetDualSource = unsafe extern "C" fn(*mut c_void, u32);
+type SetIntTargets = unsafe extern "C" fn(*mut c_void, u8);
 type GetReflection = unsafe extern "C" fn(*const c_void, i32, *mut c_void) -> bool;
 type CopyMeshInfo = unsafe extern "C" fn(*const c_void, u32, *mut MeshInfo) -> bool;
 type ReleaseMeshInfo = unsafe extern "C" fn(*mut MeshInfo) -> bool;
@@ -95,9 +96,17 @@ impl Parameter {
 }
 
 /// Logs a slow conversion (and whether the disk cache had it).
+/// Set by [`quiet_conversions`]: slow conversions are not logged (a warm-up makes thousands).
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stops the log line of each slow conversion, for a warm-up that converts every shader.
+pub fn quiet_conversions() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn note(started: std::time::Instant, dxil: usize, hit: bool) {
     let ms = started.elapsed().as_millis();
-    if ms >= 20 {
+    if ms >= 20 && !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("metal: library conversion {ms} ms (dxil {dxil} bytes, from the disk cache: {hit})");
     }
 }
@@ -235,7 +244,7 @@ impl Msc {
 
     /// DXIL (a DXBC-wrapped container) -> (shader stage, metallib bytes). Stage 8 is compute (`IRShaderStage`).
     pub fn convert(&self, dxil: &[u8], entry: Option<&str>) -> Result<(i32, Vec<u8>), ConvError> {
-        self.convert_with(dxil, entry, None, false)
+        self.convert_with(dxil, entry, None, false, 0)
     }
 
     /// Where the converter lays out `l` in the top-level argument buffer: (resource type, space,
@@ -270,16 +279,20 @@ impl Msc {
     /// [`Self::convert`] with the top-level argument buffer laid out as `layout` says (for DXIL
     /// that carries no root signature), and out-of-range raw buffer accesses made safe if it asks.
     /// `dual_source`: the pixel shader's second output is target 0's second blend source, which
-    /// the converter only emits as `[[color(0) index(1)]]` when told.
+    /// the converter only emits as `[[color(0) index(1)]]` when told. `int_targets`: bit n says
+    /// colour attachment n has an integer format; the converter then writes `SV_Target<n>` to it
+    /// as an integer, bitcast from the output (`IRCompilerSetIntRTMask`), as Metal requires of
+    /// an integer attachment.
     pub fn convert_with(
         &self,
         dxil: &[u8],
         entry: Option<&str>,
         layout: Option<&RootLayout>,
         dual_source: bool,
+        int_targets: u8,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let Some(dir) = crate::disk::dir() else {
-            return self.convert_uncached(dxil, entry, layout, dual_source);
+            return self.convert_uncached(dxil, entry, layout, dual_source, int_targets);
         };
         let started = std::time::Instant::now();
         let layout_text = format!("{layout:?}");
@@ -288,6 +301,11 @@ impl Msc {
         let mut parts: Vec<&[u8]> = Vec::new();
         if dual_source {
             parts.push(b"dual-source");
+        }
+        // So does one for integer targets (none: the key it had).
+        let int_part = [b'i', b'n', b't', int_targets];
+        if int_targets != 0 {
+            parts.push(&int_part);
         }
         parts.extend([
             dxil,
@@ -303,7 +321,7 @@ impl Msc {
             note(started, dxil.len(), true);
             return Ok((stage, lib));
         }
-        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source)?;
+        let (stage, lib) = self.convert_uncached(dxil, entry, layout, dual_source, int_targets)?;
         crate::disk::write(dir, &key, &[&stage.to_le_bytes()[..], &lib].concat());
         note(started, dxil.len(), false);
         Ok((stage, lib))
@@ -322,7 +340,7 @@ impl Msc {
             return Ok(t);
         }
         let h = self.h;
-        let threads = self.compiled(dxil, None, layout, false, |out| {
+        let threads = self.compiled(dxil, None, layout, false, 0, |out| {
             // SAFETY: the converter's documented C API (`IRShaderReflection*`, `IRObjectGetReflection`,
             // `IRShaderReflectionCopyMeshInfo` with `IRReflectionVersion_1_0`); the reflection is
             // destroyed before returning.
@@ -354,9 +372,10 @@ impl Msc {
         entry: Option<&str>,
         layout: Option<&RootLayout>,
         dual_source: bool,
+        int_targets: u8,
     ) -> Result<(i32, Vec<u8>), ConvError> {
         let h = self.h;
-        self.compiled(dxil, entry, layout, dual_source, |out| {
+        self.compiled(dxil, entry, layout, dual_source, int_targets, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.
             unsafe {
                 let stage = sym::<Stage>(h, "IRObjectGetMetalIRShaderStage")(out);
@@ -385,6 +404,7 @@ impl Msc {
         entry: Option<&str>,
         layout: Option<&RootLayout>,
         dual_source: bool,
+        int_targets: u8,
         f: impl FnOnce(*mut c_void) -> Result<T, ConvError>,
     ) -> Result<T, ConvError> {
         let h = self.h;
@@ -398,6 +418,15 @@ impl Msc {
                 if !set.is_null() {
                     let set: SetDualSource = std::mem::transmute_copy(&set);
                     set(comp, DUAL_SOURCE_ON);
+                }
+            }
+            // Reset after each compilation, so only set when asked for (older converters lack it,
+            // and keep refusing a float output for an integer attachment).
+            if int_targets != 0 {
+                let set = libc::dlsym(h, c"IRCompilerSetIntRTMask".as_ptr());
+                if !set.is_null() {
+                    let set: SetIntTargets = std::mem::transmute_copy(&set);
+                    set(comp, int_targets);
                 }
             }
             let mut signature = std::ptr::null_mut();

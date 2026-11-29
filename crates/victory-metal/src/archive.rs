@@ -1,29 +1,69 @@
-//! Compiled pipeline states kept across runs in an `MTLBinaryArchive` (one file in the library
-//! cache's folder, `disk::use_dir`). A pipeline is looked up in the archive first (failing on a
-//! miss); a miss is compiled as before and added. The archive is written back every few seconds
-//! while pipelines are being added (on a thread of its own: a write takes about half a second
-//! and the frame's thread used to wait for it), and when the backend is dropped, so a run that
-//! is killed loses at most the last few seconds' pipelines. A file Metal refuses (another GPU or
-//! OS) is replaced by an empty archive.
+//! Compiled pipeline states kept across runs in `MTLBinaryArchive` files (in the library cache's
+//! folder, `disk::use_dir`). A pipeline is looked up in the archives first (failing on a miss); a
+//! miss is compiled as before and added. New pipelines are written back every few seconds while
+//! they are being added (on a thread of its own: the frame's thread used to wait for the write),
+//! and when the backend is dropped, so a run that is killed loses at most the last few seconds'
+//! pipelines. A file Metal refuses (another GPU or OS) is removed.
+//!
+//! Metal writes a whole archive each time, and one file grew to 721 MB (6 to 20 s a write, all of
+//! it every few seconds). So the archive is a set of files, all loaded and searched together:
+//! `pipelines-<gpu>.metalarchive` (the first, never rewritten once a later file exists) and
+//! `pipelines-<gpu>.d<time>-<pid>-<n>.metalarchive` segments. Only the newest segment is added to
+//! and rewritten; when it passes `SEGMENT_MAX` it is sealed and a new one starts, so a write is
+//! at most about `SEGMENT_MAX`. shortcut: segments are never merged (Metal has no merge call), so
+//! the file count grows with the pipelines kept.
+//!
+//! Also: one archive per file set in a process (the warm-up's check made one per thread); a write
+//! comes at most once in `SAVE_SHARE` of the time since the last; and a compiled pipeline goes to
+//! its caller at once and into the archive when no write holds it.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use objc2_metal::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-const SAVE_EVERY: Duration = Duration::from_secs(5);
+const SAVE_EVERY: Duration = Duration::from_secs(10);
+/// A segment this big is sealed and the next pipelines go to a new one.
+const SEGMENT_MAX: u64 = 8 << 20;
+/// A write waits this many times its last write's length: writing takes at most 1/5 of the time.
+const SAVE_SHARE: u32 = 4;
+
+/// How long the writing thread waits after a write that took `took`.
+fn next_save_wait(took: Duration) -> Duration {
+    SAVE_EVERY.max(took * SAVE_SHARE)
+}
+
+/// A pipeline compiled and waiting to be added to the archive (a copy of its descriptor).
+enum Pending {
+    Render(Retained<MTLRenderPipelineDescriptor>),
+    Mesh(Retained<MTLMeshRenderPipelineDescriptor>),
+    Compute(Retained<MTLComputePipelineDescriptor>),
+}
+
+type Bin = Retained<ProtocolObject<dyn MTLBinaryArchive>>;
+
+/// The archives of one set: `delta` takes the additions; `list` has it and every sealed one.
+struct Segments {
+    delta: Bin,
+    delta_path: std::path::PathBuf,
+    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
+    sealed: Vec<Bin>,
+}
 
 pub(crate) struct Archive {
-    archive: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
-    list: Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>,
-    path: std::path::PathBuf,
+    dev: Dev,
+    dir: std::path::PathBuf,
+    stem: String,
     added: AtomicU32,
     /// Held for writing to add a pipeline, for reading to look one up or to write the file.
     /// Guess: Apple does not say an archive may be added to while another thread uses it.
-    changing: RwLock<()>,
+    changing: RwLock<Segments>,
+    /// Compiled pipelines not yet added: added by whoever next gets `changing` for writing without
+    /// waiting, and before each write of the file.
+    pending: Mutex<Vec<Pending>>,
 }
 
 // SAFETY: Metal's devices and archives may be used from any thread; `changing` orders the adds.
@@ -39,48 +79,116 @@ impl Archive {
         Self::open_in(dev, crate::disk::dir()?)
     }
 
+    /// The archive of `dir` for `dev`: the one already open in this process, if any.
     fn open_in(dev: &Dev, dir: &std::path::Path) -> Option<Arc<Archive>> {
+        static OPEN: Mutex<Vec<(std::path::PathBuf, u64, Weak<Archive>)>> = Mutex::new(Vec::new());
         let gpu = blake3::hash(dev.name().to_string().as_bytes()).to_hex();
         let path = dir.join(format!("pipelines-{}.metalarchive", &gpu[..8]));
-        let make = |load: bool| {
+        let id = dev.registryID();
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(_, _, a)| a.strong_count() > 0);
+        if let Some(a) = open.iter().find(|(p, i, _)| *p == path && *i == id).and_then(|(_, _, a)| a.upgrade()) {
+            return Some(a);
+        }
+        let archive = Self::load(dev, path.clone())?;
+        open.push((path, id, Arc::downgrade(&archive)));
+        Some(archive)
+    }
+
+    fn load(dev: &Dev, path: std::path::PathBuf) -> Option<Arc<Archive>> {
+        let dir = path.parent()?.to_path_buf();
+        let stem = path.file_stem()?.to_string_lossy().into_owned();
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|e| e == "metalarchive")
+                    && p.file_stem().is_some_and(|s| {
+                        let s = s.to_string_lossy();
+                        s == stem || s.starts_with(&format!("{stem}.d"))
+                    })
+            })
+            .collect();
+        files.sort();
+        let mut sealed = Vec::new();
+        for f in files {
             let d = MTLBinaryArchiveDescriptor::new();
-            if load {
-                d.setUrl(Some(&url(&path)));
+            d.setUrl(Some(&url(&f)));
+            match dev.newBinaryArchiveWithDescriptor_error(&d) {
+                Ok(a) => sealed.push(a),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&f);
+                }
             }
-            dev.newBinaryArchiveWithDescriptor_error(&d)
-        };
-        let archive = match path.exists().then(|| make(true)) {
-            Some(Ok(a)) => a,
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                make(false).ok()?
-            }
-        };
-        let list = NSArray::from_retained_slice(&[archive.clone()]);
-        let archive = Arc::new(Archive { archive, list, path, added: AtomicU32::new(0), changing: RwLock::new(()) });
+        }
+        let delta = dev.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).ok()?;
+        let mut segments = Segments { delta, delta_path: delta_path(&dir, &stem), list: NSArray::new(), sealed };
+        segments.relist();
+        let archive = Arc::new(Archive {
+            dev: dev.clone(),
+            dir,
+            stem,
+            added: AtomicU32::new(0),
+            changing: RwLock::new(segments),
+            pending: Mutex::new(Vec::new()),
+        });
         let weak = Arc::downgrade(&archive);
         let _ = std::thread::Builder::new().name("pipeline-archive".into()).spawn(move || {
+            let mut wait = SAVE_EVERY;
             loop {
-                std::thread::sleep(SAVE_EVERY);
+                std::thread::sleep(wait);
                 let Some(a) = weak.upgrade() else { return };
-                a.save();
+                wait = next_save_wait(a.save());
             }
         });
         Some(archive)
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Segments> {
         self.changing.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Counts a pipeline `add` put in the archive.
-    fn add(&self, what: &str, add: impl FnOnce() -> bool) {
-        let started = Instant::now();
-        let _changing = self.changing.write().unwrap_or_else(|e| e.into_inner());
-        if add() {
-            self.added.fetch_add(1, Ordering::Relaxed);
+    /// Queues a compiled pipeline for the archive, and adds the queue now unless that would wait.
+    fn add(&self, p: Pending) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+        self.add_pending(false);
+    }
+
+    /// Adds the queued pipelines, counting those Metal took; if `wait` is false, only when
+    /// nothing holds `changing` (a write of the file holds it for seconds).
+    fn add_pending(&self, wait: bool) {
+        let changing = if wait {
+            self.changing.write().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.changing.try_write() {
+                Ok(g) => g,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            }
+        };
+        loop {
+            let Some(p) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
+            let started = Instant::now();
+            let archive = &changing.delta;
+            let (what, added) = match &p {
+                Pending::Render(d) => {
+                    ("render pipeline added to the archive", archive.addRenderPipelineFunctionsWithDescriptor_error(d))
+                }
+                Pending::Mesh(d) => {
+                    ("mesh pipeline added to the archive", archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d))
+                }
+                Pending::Compute(d) => (
+                    "compute pipeline added to the archive",
+                    archive.addComputePipelineFunctionsWithDescriptor_error(d),
+                ),
+            };
+            if added.is_ok() {
+                self.added.fetch_add(1, Ordering::Relaxed);
+            }
+            note(started, what);
         }
-        note(started, what);
     }
 
     /// The pipeline of `d`: from the archive, else compiled and added.
@@ -91,8 +199,8 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
         let reading = self.read();
+        d.setBinaryArchives(Some(&reading.list));
         if let Ok(p) = dev.newRenderPipelineStateWithDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
@@ -106,9 +214,7 @@ impl Archive {
         // archive without holding `changing`.
         d.setBinaryArchives(None);
         let p = compile_render(dev, d, crash_key)?;
-        self.add("render pipeline added to the archive", || {
-            self.archive.addRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.add(Pending::Render(objc2_foundation::NSCopying::copy(d)));
         Ok(p)
     }
 
@@ -122,15 +228,13 @@ impl Archive {
         }
         d.setBinaryArchives(None);
         let p = compile_mesh(dev, d, crash_key)?;
-        self.add("mesh pipeline added to the archive", || {
-            self.archive.addMeshRenderPipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.add(Pending::Mesh(objc2_foundation::NSCopying::copy(d)));
         Ok(p)
     }
 
     fn archived_mesh(&self, dev: &Dev, d: &MTLMeshRenderPipelineDescriptor) -> Option<RenderPso> {
-        d.setBinaryArchives(Some(&self.list));
-        let _reading = self.read();
+        let reading = self.read();
+        d.setBinaryArchives(Some(&reading.list));
         dev.newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
@@ -147,8 +251,8 @@ impl Archive {
         crash_key: &str,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, String> {
         let started = Instant::now();
-        d.setBinaryArchives(Some(&self.list));
         let reading = self.read();
+        d.setBinaryArchives(Some(&reading.list));
         if let Ok(p) = dev.newComputePipelineStateWithDescriptor_options_reflection_error(
             d,
             MTLPipelineOption::FailOnBinaryArchiveMiss,
@@ -160,33 +264,69 @@ impl Archive {
         drop(reading);
         d.setBinaryArchives(None);
         let p = compile_compute(dev, d, crash_key)?;
-        self.add("compute pipeline added to the archive", || {
-            self.archive.addComputePipelineFunctionsWithDescriptor_error(d).is_ok()
-        });
+        self.add(Pending::Compute(objc2_foundation::NSCopying::copy(d)));
         Ok(p)
     }
 
-    /// Writes the archive back (to a temporary name, then renamed) if pipelines were added.
-    fn save(&self) {
+    /// Writes the newest segment back (to a temporary name, then renamed) if pipelines were added,
+    /// after adding the queued ones; seals it when it is big. How long the write took (zero
+    /// without one).
+    pub(crate) fn save(&self) -> Duration {
         // One writer at a time: the temporary name is the process's.
         static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        self.add_pending(true);
         if self.added.swap(0, Ordering::Relaxed) == 0 {
-            return;
+            return Duration::ZERO;
         }
         let started = Instant::now();
-        let _reading = self.read();
-        let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
-        if self.archive.serializeToURL_error(&url(&tmp)).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let len = {
+            let reading = self.read();
+            let path = &reading.delta_path;
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            let r = reading.delta.serializeToURL_error(&url(&tmp));
+            if let Err(e) = &r {
+                eprintln!("metal: pipeline archive not written: {}", e.localizedDescription());
+            }
+            if r.is_err() || std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            std::fs::metadata(path).map_or(0, |m| m.len())
+        };
+        if len > SEGMENT_MAX {
+            self.seal();
         }
         note(started, "pipeline archive written");
+        started.elapsed()
     }
+
+    /// The newest segment is final: the next additions go to a new one.
+    fn seal(&self) {
+        let Ok(new) = self.dev.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()) else { return };
+        let mut s = self.changing.write().unwrap_or_else(|e| e.into_inner());
+        let old = std::mem::replace(&mut s.delta, new);
+        s.sealed.push(old);
+        s.delta_path = delta_path(&self.dir, &self.stem);
+        s.relist();
+    }
+}
+
+impl Segments {
+    fn relist(&mut self) {
+        let all: Vec<Bin> = std::iter::once(self.delta.clone()).chain(self.sealed.iter().cloned()).collect();
+        self.list = NSArray::from_retained_slice(&all);
+    }
+}
+
+fn delta_path(dir: &std::path::Path, stem: &str) -> std::path::PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    dir.join(format!("{stem}.d{secs}-{}-{}.metalarchive", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
 impl Drop for Archive {
     fn drop(&mut self) {
-        self.save();
+        let _ = self.save();
     }
 }
 
@@ -381,6 +521,137 @@ mod tests {
         d
     }
 
+    /// `n` compute descriptors of different kernels (and one whose pipeline Metal refuses: its
+    /// kernel calls a function nothing defines).
+    fn compute_descriptors(dev: &Dev, n: usize) -> (Vec<Retained<MTLComputePipelineDescriptor>>, Retained<MTLComputePipelineDescriptor>) {
+        let mut source = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
+        for i in 0..n {
+            source += &format!(
+                "kernel void k{i}(device uint* b [[buffer(0)]], uint t [[thread_position_in_grid]]) {{ b[t] = t * {i}u + 1u; }}\n"
+            );
+        }
+        source += "[[visible]] extern uint missing(uint);\n";
+        source += "kernel void broken(device uint* b [[buffer(0)]], uint t [[thread_position_in_grid]]) { b[t] = missing(t); }\n";
+        let library = dev.newLibraryWithSource_options_error(&NSString::from_str(&source), None).expect("test kernels");
+        let descriptor = |name: &str| {
+            let d = MTLComputePipelineDescriptor::new();
+            d.setComputeFunction(library.newFunctionWithName(&NSString::from_str(name)).as_deref());
+            d
+        };
+        ((0..n).map(|i| descriptor(&format!("k{i}"))).collect(), descriptor("broken"))
+    }
+
+    fn archived_compute(a: &Archive, dev: &Dev, d: &MTLComputePipelineDescriptor) -> bool {
+        d.setBinaryArchives(Some(&a.read().list));
+        dev.newComputePipelineStateWithDescriptor_options_reflection_error(d, MTLPipelineOption::FailOnBinaryArchiveMiss, None)
+            .is_ok()
+    }
+
+    /// A write of the file holds the archive for seconds (6 to 20 s at 721 MB); pipelines compiled
+    /// meanwhile, and one that fails, still reach their caller at once, and the write after adds them.
+    /// The warm-up's check used to wait for every write in turn (42 minutes, unfinished).
+    #[test]
+    fn compiles_do_not_wait_for_a_write_of_the_file() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        const N: usize = 6;
+        let (ds, broken) = compute_descriptors(&dev, N);
+        let writing = a.read();
+        let (tx, rx) = mpsc::channel();
+        let (a2, dev2) = (Sendable(a.clone()), Sendable(dev.clone()));
+        let (ds2, broken2) = (Sendable(ds.clone()), Sendable(broken.clone()));
+        std::thread::spawn(move || {
+            let (a, dev, ds, broken) = (a2, dev2, ds2, broken2);
+            for d in &ds.0 {
+                tx.send(a.0.compute(&dev.0, d, "test").is_ok()).unwrap();
+            }
+            tx.send(a.0.compute(&dev.0, &broken.0, "test-broken").is_ok()).unwrap();
+        });
+        for i in 0..N {
+            let made = rx.recv_timeout(Duration::from_secs(60));
+            assert_eq!(made, Ok(true), "pipeline {i} while the file is being written");
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(60)), Ok(false), "the refused pipeline's error");
+        drop(writing);
+        a.save();
+        assert_eq!(a.pending.lock().unwrap().len(), 0);
+        drop(a);
+        let b = Archive::open_in(&dev, dir.path()).unwrap();
+        for (i, d) in ds.iter().enumerate() {
+            assert!(archived_compute(&b, &dev, d), "pipeline {i} in the written file");
+        }
+    }
+
+    /// A sealed segment is never written again: the next run's pipelines go to a new file, and a
+    /// third run finds both.
+    #[test]
+    fn a_later_run_writes_a_new_file_and_leaves_the_old_one() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (ds, _) = compute_descriptors(&dev, 4);
+        let files = || {
+            let mut v: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| (e.path(), e.metadata().unwrap().len())).collect();
+            v.sort();
+            v
+        };
+        let first = Archive::open_in(&dev, dir.path()).unwrap();
+        first.compute(&dev, &ds[0], "t0").unwrap();
+        first.save();
+        drop(first);
+        let before = files();
+        assert_eq!(before.len(), 1);
+        let second = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&second, &dev, &ds[0]));
+        second.compute(&dev, &ds[1], "t1").unwrap();
+        second.save();
+        drop(second);
+        let after = files();
+        assert_eq!(after.len(), 2);
+        assert!(after.contains(&before[0]), "the first file is untouched");
+        let third = Archive::open_in(&dev, dir.path()).unwrap();
+        assert!(archived_compute(&third, &dev, &ds[0]) && archived_compute(&third, &dev, &ds[1]));
+        assert!(!archived_compute(&third, &dev, &ds[2]));
+    }
+
+    /// A segment over `SEGMENT_MAX` is sealed: the pipelines after it go to another file.
+    #[test]
+    fn a_big_segment_is_sealed() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (ds, _) = compute_descriptors(&dev, 2);
+        let a = Archive::open_in(&dev, dir.path()).unwrap();
+        a.compute(&dev, &ds[0], "t0").unwrap();
+        a.save();
+        let first = a.read().delta_path.clone();
+        a.seal();
+        assert_ne!(a.read().delta_path, first);
+        assert_eq!(a.read().sealed.len(), 1);
+        a.compute(&dev, &ds[1], "t1").unwrap();
+        a.save();
+        assert!(first.exists() && a.read().delta_path.exists());
+        assert!(archived_compute(&a, &dev, &ds[0]) && archived_compute(&a, &dev, &ds[1]));
+    }
+
+    /// Every device of a process (the check makes one a thread) shares the archive of a file.
+    #[test]
+    fn one_archive_per_file_in_a_process() {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else { return };
+        let (one, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = Archive::open_in(&dev, one.path()).unwrap();
+        let b = Archive::open_in(&dev, one.path()).unwrap();
+        let c = Archive::open_in(&dev, other.path()).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn writes_take_at_most_a_fifth_of_the_time() {
+        assert_eq!(next_save_wait(Duration::ZERO), SAVE_EVERY);
+        assert_eq!(next_save_wait(Duration::from_millis(500)), SAVE_EVERY);
+        assert_eq!(next_save_wait(Duration::from_secs(7)), Duration::from_secs(28));
+    }
+
     /// A mesh pipeline is compiled once: a later run finds it in the archive's file.
     #[test]
     fn a_mesh_pipeline_is_kept_in_the_archive() {
@@ -415,7 +686,7 @@ mod tests {
         // What the `pipeline-archive` thread does every `SAVE_EVERY`, with no drop (`Title` is in a static).
         a1.save();
         assert_eq!(a1.added.load(Ordering::Relaxed), 0);
-        assert!(a1.path.exists());
+        assert!(a1.read().delta_path.exists());
 
         // Reload the converted metallib from a fresh temporary URL (as a second run does)
         // and verify FailOnBinaryArchiveMiss hits on the reopened archive.
@@ -425,7 +696,7 @@ mod tests {
         let d2 = MTLComputePipelineDescriptor::new();
         d2.setComputeFunction(Some(&f2));
         let a2 = Archive::open_in(&m.dev, dir.path()).unwrap();
-        d2.setBinaryArchives(Some(&a2.list));
+        d2.setBinaryArchives(Some(&a2.read().list));
         m.dev
             .newComputePipelineStateWithDescriptor_options_reflection_error(
                 &d2,
