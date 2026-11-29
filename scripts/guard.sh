@@ -49,6 +49,8 @@ ALLOWED_DATA='^crates/victory-formats/src/bcpack-tables\.bin$'
 check_blob() { # $1 = label  $2 = path  $3 = blob id
   local label="$1" path="$2" blob="$3" size
   if echo "$path" | grep -Eq "$ALLOWED_DATA"; then return 0; fi
+  # Maintainer-reviewed assets, matched by exact content (blob id) and path (.github/reviewed-assets.txt).
+  if [ -f .github/reviewed-assets.txt ] && grep -Eq "^$blob $path( |$)" .github/reviewed-assets.txt; then return 0; fi
   size=$(git cat-file -s "$blob" 2>/dev/null) || return 0
   if echo "$path" | grep -Eiq "$BAD_EXT"; then report "$label" "$path" "forbidden extension"; fi
   if [ "$size" -gt "$MAX_BYTES" ]; then

@@ -1,9 +1,13 @@
 name: CI
 
+# No automatic runs. Every run is approved by a maintainer:
+# - on a pull request, a maintainer adds the `ci-approved` label (only maintainers can label);
+#   new commits need the label removed and added again;
+# - anything else is started by hand (Actions > CI > Run workflow).
 on:
   pull_request:
-  push:
-    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,6 +23,7 @@ jobs:
   # Keeps game data, SDK names, personal data and secrets out. Runs over every commit of a pull request,
   # or over the pushed range, and over the whole tree.
   guard:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-approved'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -29,7 +34,7 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           else
-            range="${{ github.event.before }}..${{ github.sha }}"
+            range="${{ github.sha }}~1..${{ github.sha }}"
           fi
           case "$range" in 0000000*) range="${{ github.sha }}~1..${{ github.sha }}" ;; esac
           /bin/bash scripts/guard.sh --range "$range"
@@ -41,6 +46,7 @@ jobs:
           gitleaks dir . --no-banner --redact
 
   scripts:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-approved'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -53,6 +59,7 @@ jobs:
         run: /bin/bash tools/corpus/compare.sh --self-test
 
   build-test:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-approved'
     runs-on: macos-latest # arm64
     timeout-minutes: 90
     steps:
@@ -73,6 +80,7 @@ jobs:
 
   # Advisory until the lint debt of the macOS target is paid (see CHANGELOG.md, Known).
   lint:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'ci-approved'
     runs-on: macos-latest
     continue-on-error: true
     steps:

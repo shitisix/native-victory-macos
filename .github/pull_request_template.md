@@ -1,3 +1,7 @@
+Fixes #
+
+<!-- Link the issue (Fixes #n or Part of #n). About 400 changed lines at most, tests and docs excluded: see CONTRIBUTING.md. -->
+
 ## What
 
 <!-- One change per pull request. What changes, in a sentence or two. -->

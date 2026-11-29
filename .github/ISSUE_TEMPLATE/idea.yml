@@ -1,0 +1,32 @@
+name: Idea or improvement
+description: A change you propose (speed, tooling, picture), with the evidence that points to it.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [docs/ROADMAP.md](https://github.com/shitisix/native-victory-macos/blob/main/docs/ROADMAP.md) and the open issues first.
+        **Nothing from the game is attached or quoted.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What you propose
+    validations: {required: true}
+  - type: textarea
+    id: why
+    attributes:
+      label: Why (evidence)
+      description: Profile lines, frame times, oracle results, or a reference implementation (link) that shows the gain.
+    validations: {required: true}
+  - type: textarea
+    id: plan
+    attributes:
+      label: How to test it
+      description: The smallest test that would show it works, and behind which `VICTORY_*` switch it would go.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Checks
+      options:
+        - label: Nothing from the game is attached or quoted.
+          required: true

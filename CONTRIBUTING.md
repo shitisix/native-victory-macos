@@ -11,6 +11,19 @@ Microsoft or Apple SDK files. Captures, snapshots and dumps stay on your disk, o
 `scripts/guard.sh` and `cargo xtask policy` enforce this; CI runs both. If either blocks your commit, fix the commit.
 Do not weaken the check.
 
+## Issues
+
+- Search first: open issues and [docs/ROADMAP.md](docs/ROADMAP.md). Add your numbers to an existing issue instead of
+  opening a duplicate.
+- One problem per issue. Use a form (visual defect, crash, measurement, idea); blank issues are off.
+- Give the commit (`git rev-parse --short HEAD`), every `VICTORY_*` switch set, the console profile, and the Mac
+  (chip, memory, macOS).
+- Evidence is numbers and log lines: frame times, refused shader hashes and counts, oracle verdicts, crash address.
+  No screenshots or recordings of game content, no game files, no shader code from the game.
+- Say what you measured and what you only suspect. A hypothesis is welcome when it is marked as one.
+- Priority labels (`P0 - critical` to `P3 - low`) are set by maintainers: P0 blocks publishing (picture, shaders),
+  P1 is stability and visible defects, P2 comes after publishing (speed, Series S), P3 is nice to have.
+
 ## Set up
 
 Follow the build steps in [README.md](README.md#build-and-run). Then check that the tests pass before you change
@@ -28,6 +41,20 @@ The tests for `victory-gpu` and `victory-metal` need a real Metal device and are
   three pull requests.
 - A fix comes with a unit test that fails without the fix, where it can be tested without the game.
 - Commit messages say what, why and how it was tested, with numbers (see Evidence below).
+
+## Pull request limits
+
+- Link the issue it addresses (`Fixes #12` or `Part of #12`). A change with no issue gets one first.
+- At most about 400 changed lines, tests and docs excluded. Larger changes: open an issue with a design note first and
+  split the work into pull requests that each build and pass on their own.
+- One topic. Formatting, renames and moves go in their own pull request, never mixed with behaviour changes.
+- Open it as a draft while work is in progress; mark it ready only when the checklist below is done.
+- CI never runs by itself: a maintainer starts it by adding the `ci-approved` label (again after new commits) or by
+  hand. CI must be green before merge. One maintainer review is required; answer review comments with commits, do not force-push after
+  review starts.
+- Merges are squash merges; the pull request title becomes the commit title, so write it as one: what changes, in the
+  imperative, under 72 characters.
+- A pull request with no activity for 30 days is closed; reopen it any time.
 
 ## Switches: default off
 

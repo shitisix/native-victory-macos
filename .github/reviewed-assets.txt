@@ -1,0 +1,4 @@
+# Reviewed project assets: "<git blob id> <path>  # what it is, who reviewed it".
+# The guard skips the size and entropy checks ONLY for this exact content at this exact path.
+# Adding a line is a maintainer decision in its own pull request. Never list game content.
+520f54793f661229a39c86ebd0ff6619f33805ab docs/images/banner.jpg  # project banner, original artwork, no game content (maintainer)
