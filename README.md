@@ -88,7 +88,7 @@ Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHA
 - The picture is incomplete: compute shaders that the translator refuses (15 of 773 in the judged frame) leave their
   work undone, and vertex and mesh shaders have not been judged against the interpreter.
 - Series S build: reaches the world only with the stable configuration and shows black (the upscaler passes are refused).
-- Face and hair rendering and audio are known issues and not worked on yet.
+- Faces/hair glitch intermittently and audio is wrong: see [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for the full list.
 - Speed work is paused.
 - Float edge cases: denormal handling differs from the console in a few shaders (Metal Shader Converter ignores the
   DXIL flush-to-zero mode, so only per-operation flushing works).
@@ -108,6 +108,10 @@ Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHA
 Start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
+
+- [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md): what you will see today, by issue.
+- [docs/ROADMAP.md](docs/ROADMAP.md): priorities for the first public release (live list: the pinned tracking issue).
+- [CHANGELOG.md](CHANGELOG.md): what changed, with numbers.
 
 | Document | What it covers |
 | --- | --- |

@@ -59,6 +59,17 @@ shader-cache key).
 - Bulk data (builds, dumps, captures, caches) goes on a data disk, not the system disk. Use `CARGO_TARGET_DIR` per
   branch and share compiled crates with a compiler cache where available.
 
+## Issues, pull requests and CI
+
+Follow the `issues-and-prs` skill (`.claude/skills/issues-and-prs/SKILL.md`). In short:
+
+- Evidence leaves the machine only through `scripts/report.sh` (safe summary of a run log); never paste a raw log.
+- Search before filing; a result about a known problem is a comment on its issue. The pinned tracking issue lists
+  open problems by priority (`P0 - critical` blocks publishing ... `P3 - low`); maintainers set priorities.
+- Pull requests: one topic, about 400 changed lines at most, `Fixes #n`, the template filled with numbers, draft until
+  the checklist is done, switch default off, guard clean.
+- CI never runs by itself: a maintainer starts it with the `ci-approved` label or by hand.
+
 ## Scripts
 
 macOS `/bin/bash` is 3.2: no `declare -A`, no `mapfile`. Dry-run a script (echo the commands) once before a series of
@@ -79,6 +90,8 @@ scripts/guard.sh --range origin/main..HEAD
 The `victory-gpu` and `victory-metal` tests need a Metal device; run them on the Mac, not in CI.
 
 ## Where things are
+
+- Status for users: `docs/KNOWN-ISSUES.md`; priorities: `docs/ROADMAP.md` and the pinned tracking issue; history: `CHANGELOG.md`. Keep all three current when a result changes an issue.
 
 | Area | Code |
 |---|---|
