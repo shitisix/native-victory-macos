@@ -24,10 +24,11 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use victory_platform::mem::{self, Protect};
+use victory_platform::profile;
 
 use super::teb::{self, OFF_HOST_TSD};
 
@@ -72,18 +73,23 @@ core::arch::global_asm!(
     "mov [r12 + {in_host_ctx}], r14",
     "mov [r12 + {in_host_rbp}], rbp",
     "mov [r12 + {in_host}], r13",
-    // VICTORY_PROFILE: the time stamp counter at entry, for traced stubs.
+    "mov rbx, [r12 + {host_tsd}]",
+    "mov rdi, rbx",
+    "mov eax, {set_gs}",
+    "syscall",
+    // Traced stubs (bit 0 of the context), with the host's GS: the time stamp counter at entry
+    // (VICTORY_PROFILE_STUBS) and the host-call profiler's entry (VICTORY_PROFILE_CALLS), whose
+    // token waits at 0xF8. Integer arguments are reloaded below; this bridge has no float ones.
     "test r14, 1",
     "jz 9f",
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
     "mov [rsp + 0xF0], rax",
+    "lea rdi, [r14 - 1]",
+    "call {prof_enter}",
+    "mov [rsp + 0xF8], rax",
     "9:",
-    "mov rbx, [r12 + {host_tsd}]",
-    "mov rdi, rbx",
-    "mov eax, {set_gs}",
-    "syscall",
     "mov rdi, [rsp + 0x30]",
     "mov rsi, [rsp + 0x38]",
     "mov rdx, [rsp + 0x40]",
@@ -122,7 +128,7 @@ core::arch::global_asm!(
     "mov esi, r13d",
     "mov rdx, [rsp + 0x30]",
     "mov rcx, [rbp + 8]",
-    "mov r8, [rsp + 0xF0]",
+    "lea r8, [rsp + 0xF0]",
     "lea r9, [rsp + 0x30]",
     "call {trace_ret}",
     "8:",
@@ -162,7 +168,7 @@ core::arch::global_asm!(
     "push r12",
     "push r13",
     "push r14",
-    "sub rsp, 0x140",
+    "sub rsp, 0x150",
     "mov [rsp + 0x60], rcx",
     "mov [rsp + 0x68], rdx",
     "mov [rsp + 0x70], r8",
@@ -179,6 +185,7 @@ core::arch::global_asm!(
     "movaps [rsp + 0x110], xmm15",
     "mov r12, gs:[0x30]",
     "mov r13, r10",
+    "mov r14, r11",
     "mov rbx, [r12 + {host_tsd}]",
     "movaps [rsp + 0x40], xmm0",
     "movaps [rsp + 0x50], xmm1",
@@ -187,6 +194,14 @@ core::arch::global_asm!(
     "mov rdi, rbx",
     "mov eax, {set_gs}",
     "syscall",
+    // A traced stub (VICTORY_PROFILE_CALLS only): the profiler's entry, token at 0x140. The
+    // argument registers are reloaded from where they were saved.
+    "test r14, 1",
+    "jz 12f",
+    "lea rdi, [r14 - 1]",
+    "call {prof_enter}",
+    "mov [rsp + 0x140], rax",
+    "12:",
     // Stack arguments 5 to 10, above the callee's 32 bytes of shadow space.
     "mov rax, [rbp + 0x30]",
     "mov [rsp + 0x20], rax",
@@ -207,6 +222,11 @@ core::arch::global_asm!(
     "call r13",
     "mov r13, rax",
     "movaps [rsp + 0x40], xmm0",
+    "test r14, 1",
+    "jz 13f",
+    "mov rdi, [rsp + 0x140]",
+    "call {prof_exit}",
+    "13:",
     "mov rdi, r12",
     "mov eax, {set_gs}",
     "syscall",
@@ -222,7 +242,7 @@ core::arch::global_asm!(
     "movaps xmm13, [rsp + 0xF0]",
     "movaps xmm14, [rsp + 0x100]",
     "movaps xmm15, [rsp + 0x110]",
-    "add rsp, 0x140",
+    "add rsp, 0x150",
     "pop r14",
     "pop r13",
     "pop r12",
@@ -301,6 +321,8 @@ core::arch::global_asm!(
     host_tsd = const OFF_HOST_TSD,
     set_gs = const SET_GS_BASE,
     trace_ret = sym trace_ret,
+    prof_enter = sym prof_enter,
+    prof_exit = sym prof_exit,
     in_host = const super::teb::OFF_IN_HOST,
     in_host_ret = const super::teb::OFF_IN_HOST_RET,
     in_host_ctx = const super::teb::OFF_IN_HOST_CTX,
@@ -313,20 +335,69 @@ struct Traced {
     slot: usize,
     /// An import's symbol (the area is its DLL); those log every call.
     name: &'static str,
-    /// VICTORY_PROFILE: calls, total and longest time in the call (TSC ticks).
+    /// The host function the stub calls (what names a method in the profiler's report).
+    target: usize,
+    /// VICTORY_PROFILE_CALLS: the profiler's site, registered at the first call (0 before).
+    site: AtomicU32,
+    /// VICTORY_PROFILE_STUBS: calls, total and longest time in the call (TSC ticks).
     calls: AtomicU64,
     ticks: AtomicU64,
     longest: AtomicU64,
 }
 
+impl Traced {
+    /// The profiler's site for this stub: `dll!symbol` for an import (a wait if its name is
+    /// one, [`profile::import_kind`]), `area+offset function` for a method.
+    fn site(&self) -> u32 {
+        match self.site.load(Ordering::Relaxed) {
+            0 => {
+                let id = if self.name.is_empty() {
+                    let prefix = format!("{}+{:#x}", self.area, self.slot * 8);
+                    profile::register_crossing(profile::Name::Target { prefix, target: self.target }, profile::Kind::Work)
+                } else {
+                    let name = format!("{}!{}", self.area, self.name);
+                    profile::register_crossing(profile::Name::Text(name), profile::import_kind(self.name))
+                };
+                // Two threads' first calls at once: the first registration wins.
+                match self.site.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => id,
+                    Err(won) => won,
+                }
+            }
+            id => id,
+        }
+    }
+}
+
+/// The bridge's call into the profiler at a traced stub's entry, with the host's GS: the token
+/// for [`prof_exit`] (0: not profiled).
+extern "C" fn prof_enter(info: &Traced) -> u64 {
+    if !profile::enabled() {
+        return 0;
+    }
+    profile::enter(info.site())
+}
+
+/// The bridge's call into the profiler as the call returns, before GS goes back to the TEB.
+extern "C" fn prof_exit(token: u64) {
+    profile::exit(token);
+}
+
+/// Whether stubs made now are traced for the host-call profiler (`VICTORY_PROFILE_CALLS`).
+pub(crate) fn profiling_calls() -> bool {
+    profile::enabled()
+}
+
 /// Every `Traced` record, for the profile dump.
 static TRACED: Mutex<Vec<&'static Traced>> = Mutex::new(Vec::new());
 
-fn new_traced(area: &'static str, slot: usize, name: &'static str) -> &'static Traced {
+fn new_traced(area: &'static str, slot: usize, name: &'static str, target: usize) -> &'static Traced {
     let t: &'static Traced = Box::leak(Box::new(Traced {
         area,
         slot,
         name,
+        target,
+        site: AtomicU32::new(0),
         calls: Default::default(),
         ticks: Default::default(),
         longest: Default::default(),
@@ -335,11 +406,11 @@ fn new_traced(area: &'static str, slot: usize, name: &'static str) -> &'static T
     t
 }
 
-/// `VICTORY_PROFILE=<seconds>`: every title-to-host call is timed (count, total, longest) and the
+/// `VICTORY_PROFILE_STUBS=<seconds>` (was `VICTORY_PROFILE`, now the frame profiler's): every title-to-host call is timed (count, total, longest) and the
 /// table is logged, longest total first, every that many seconds.
 pub(crate) fn profile_seconds() -> Option<u64> {
     static SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| std::env::var("VICTORY_PROFILE").ok()?.parse().ok())
+    *SECS.get_or_init(|| std::env::var("VICTORY_PROFILE_STUBS").ok()?.parse().ok())
 }
 
 fn tsc() -> u64 {
@@ -347,8 +418,50 @@ fn tsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Starts the thread that logs the profile.
+/// What one title-to-host crossing costs on this machine, in ns: a call through an untraced stub
+/// less a call of title code straight (both from `call_win64`), the least of three rounds. The
+/// bridge's GS switches are system calls, outside the span the profiler times.
+pub(crate) fn measure_crossing() -> Option<f64> {
+    extern "C" fn host_noop(a: u64) -> u64 {
+        a
+    }
+    extern "win64" fn title_noop(a: u64) -> u64 {
+        a
+    }
+    let mut block = StubBlock::new(1).ok()?;
+    let stub = block.emit(host_noop as *const () as usize, 0, false).ok()?;
+    block.seal().ok()?;
+    // A thread of its own: it gets a TEB for the measurement and drops it.
+    std::thread::spawn(move || {
+        let per = |f: usize| {
+            const N: u64 = 20_000;
+            let start = std::time::Instant::now();
+            for i in 0..N {
+                // SAFETY: a stub, or Windows x64 code of ours, taking one integer.
+                std::hint::black_box(unsafe { call_win64(f, &[i]) });
+            }
+            start.elapsed().as_nanos() as f64 / N as f64
+        };
+        let (mut through, mut direct) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            through = through.min(per(stub));
+            direct = direct.min(per(title_noop as *const () as usize));
+        }
+        (through - direct).max(0.0)
+    })
+    .join()
+    .ok()
+}
+
+/// Starts the thread that logs the profile; with `VICTORY_PROFILE_CALLS`, measures the cost of
+/// a crossing first.
 pub(crate) fn start_profile() {
+    if profiling_calls()
+        && let Some(ns) = measure_crossing()
+    {
+        profile::set_crossing_ns(ns);
+        tracing::info!(crossing_ns = format_args!("{ns:.0}"), every = profile::every(), "VICTORY_PROFILE_CALLS: host-call profiler on");
+    }
     let Some(secs) = profile_seconds() else { return };
     std::thread::spawn(move || {
         let (t0, c0) = (std::time::Instant::now(), tsc());
@@ -382,10 +495,19 @@ pub(crate) fn start_profile() {
 
 /// The context word that makes a stub log its results: `area!name` imports
 /// when `VICTORY_TRACE_IMPORTS` is set (see [`trace_imports`]).
-pub(crate) fn traced_import(dll: &str, symbol: &str) -> usize {
+pub(crate) fn traced_import(dll: &str, symbol: &str, target: usize) -> usize {
     let leak = |s: &str| &*Box::leak(s.to_string().into_boxed_str());
-    let info = new_traced(leak(dll), 0, leak(symbol));
+    let info = new_traced(leak(dll), 0, leak(symbol), target);
     info as *const Traced as usize | 1
+}
+
+/// A traced context for a stub the profiler should see that has no import name or table slot
+/// (`area`: `proc` for `GetProcAddress`, `callback` for host callbacks); 0 while it is off.
+fn profiled_context(area: &'static str, target: usize) -> usize {
+    if !profiling_calls() {
+        return 0;
+    }
+    new_traced(area, 0, "", target) as *const Traced as usize | 1
 }
 
 /// Whether to log every call of every import (`VICTORY_TRACE_IMPORTS=1`).
@@ -404,7 +526,11 @@ pub(crate) fn traced_name(context: usize) -> Option<(&'static str, &'static str,
     Some((info.area, info.name, info.slot * 8))
 }
 
-extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, start: u64, args: *const u64) {
+/// `stamps`: the time stamp counter at entry, then the profiler's token (the bridge's frame).
+extern "C" fn trace_ret(info: &Traced, hr: i32, this: usize, ret: usize, stamps: *const [u64; 2], args: *const u64) {
+    // SAFETY: two words of the bridge's frame, written at entry.
+    let [start, token] = unsafe { *stamps };
+    profile::exit(token);
     if callbacks_enabled() {
         note_callbacks(info, args);
     }
@@ -578,7 +704,7 @@ pub fn host_callbacks(targets: &[(usize, bool)]) -> Result<Vec<usize>> {
     let mut block = StubBlock::new(targets.len())?;
     let stubs = targets
         .iter()
-        .map(|&(target, win64)| block.emit(target, 0, win64))
+        .map(|&(target, win64)| block.emit(target, profiled_context("callback", target), win64))
         .collect::<Result<Vec<_>>>()?;
     block.seal()?;
     Ok(stubs)
@@ -645,7 +771,7 @@ pub unsafe fn bridged_table(
     let mut unique: Vec<(usize, bool)> = targets.clone();
     unique.sort_unstable();
     unique.dedup();
-    let tracing_on = trace_level() > 0 || profile_seconds().is_some() || callbacks_enabled();
+    let tracing_on = trace_level() > 0 || profile_seconds().is_some() || callbacks_enabled() || profiling_calls();
     let mut block = StubBlock::new(unique.len() + len + SPARE_SLOTS)?;
     let mut stub_of = std::collections::HashMap::new();
     let mut copy: Vec<usize> = Vec::with_capacity(len + SPARE_SLOTS);
@@ -656,11 +782,11 @@ pub unsafe fn bridged_table(
                 copy.push(0);
                 continue;
             }
-            let info = new_traced(area, slot, "");
+            let info = new_traced(area, slot, "", s as usize);
             let ctx = info as *const Traced as usize | 1;
             let win64 = is_win64(s as usize);
-            // win64 targets skip the remapping and cannot be traced.
-            copy.push(block.emit(s as usize, if win64 { 0 } else { ctx }, win64)?);
+            // win64 targets skip the remapping and are traced by the profiler only.
+            copy.push(block.emit(s as usize, if win64 && !profiling_calls() { 0 } else { ctx }, win64)?);
         }
     } else {
         for &(target, win64) in &unique {
@@ -794,7 +920,7 @@ pub fn stub_for(address: usize) -> Result<usize> {
         return Ok(address);
     }
     let mut block = StubBlock::new(1)?;
-    let stub = block.emit(address, 0, is_win64(address))?;
+    let stub = block.emit(address, profiled_context("proc", address), is_win64(address))?;
     block.seal()?;
     Ok(stub)
 }
@@ -874,3 +1000,7 @@ pub fn report_callbacks() {
         tracing::warn!("never called: {line}");
     }
 }
+
+#[cfg(test)]
+#[path = "bridge_profile_tests.rs"]
+mod profile_tests;

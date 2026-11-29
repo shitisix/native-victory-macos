@@ -131,7 +131,6 @@ fn map_dll(
         return Err(err);
     }
     // Before any thread runs title code, and while its index word is writable.
-    #[cfg(target_arch = "x86_64")]
     if let Some(tls) = image.tls() {
         super::teb::register_tls(tls);
     }

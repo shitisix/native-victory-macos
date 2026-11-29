@@ -23,11 +23,12 @@ mod bind;
 pub mod bridge;
 #[cfg(target_arch = "x86_64")]
 pub mod dump;
-#[cfg(target_arch = "x86_64")]
+/// Replacing bytes of a mapped image before its code runs.
+pub mod patch;
 mod run;
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+pub mod guest;
 pub mod teb;
-#[cfg(target_arch = "x86_64")]
 pub mod threadctl;
 
 #[cfg(target_arch = "x86_64")]
@@ -37,7 +38,8 @@ pub use bridge::{
     bridged_copy_of, bridged_table, call_win64, declare_direct, declare_win64, exit_title_thread,
     expose_object, host_callbacks, is_bridged, is_title_code,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "aarch64")]
+pub use guest::{call_win64, exit_title_thread, is_title_code};
 pub use run::{
     attach, attach_dll, disable_thread_calls, register_dll_thread_notices,
     register_thread_callbacks, run_entry, run_entry_with, spawn_title_thread,

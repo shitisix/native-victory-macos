@@ -406,6 +406,18 @@ fn describe(id: u32, s: &Snapshot) -> String {
 
 /// The calling thread's title call chain (image offsets) while it is in a host call, for
 /// diagnostics such as `VICTORY_TRACE_HANDLES`.
+/// The title image's rva of the return address of the host call this thread is in (0: none);
+/// for `VICTORY_PROFILE`'s wait watchdog.
+pub fn title_caller_rva() -> usize {
+    let teb = super::teb::current() as usize;
+    if teb == 0 || read(teb, OFF_IN_HOST) == 0 {
+        return 0;
+    }
+    let ret = read(teb, OFF_IN_HOST_RET);
+    let (base, end) = victory_platform::watch::image();
+    if (base..end).contains(&ret) { ret - base } else { 0 }
+}
+
 pub fn caller_chain() -> Vec<usize> {
     let teb = super::teb::current() as usize;
     if teb == 0 || read(teb, OFF_IN_HOST) == 0 {

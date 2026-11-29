@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 
-use super::bridge::{StubBlock, is_direct, is_win64, callbacks_enabled, profile_seconds, trace_imports, traced_import};
+use super::bridge::{StubBlock, is_direct, is_win64, callbacks_enabled, profile_seconds, profiling_calls, trace_imports, traced_import};
 use super::dump::enabled as dump_enabled;
 use super::image::NativeImage;
 use crate::{
@@ -82,12 +82,14 @@ pub fn bind_imports(
                         address
                     } else {
                         let win64 = is_win64(address);
-                        // win64 functions skip the remapping, and the trace.
-                        let context = if (trace_imports() || dump_enabled() || profile_seconds().is_some() || callbacks_enabled()) && !win64 {
-                            traced_import(&module.dll, &entry.symbol.to_string())
+                        // win64 functions skip the remapping, and the trace (the host-call
+                        // profiler's excepted).
+                        let traced = if win64 {
+                            profiling_calls()
                         } else {
-                            0
+                            trace_imports() || dump_enabled() || profile_seconds().is_some() || callbacks_enabled() || profiling_calls()
                         };
+                        let context = if traced { traced_import(&module.dll, &entry.symbol.to_string(), address) } else { 0 };
                         block.emit(address, context, win64)?
                     }
                 }

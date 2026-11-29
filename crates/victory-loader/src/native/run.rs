@@ -6,10 +6,32 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use victory_platform::thread::{self, Thread};
 
-use super::bridge::{call_thread_entry, call_win64};
+use super::call_win64;
+#[cfg(target_arch = "x86_64")]
+use super::bridge::call_thread_entry;
+
+/// A thread's start routine: a plain guest call on the arm64 host (no exit frame to leave through).
+///
+/// # Safety
+/// As for [`call_win64`], with one argument.
+#[cfg(target_arch = "aarch64")]
+unsafe fn call_thread_entry(f: usize, param: usize) -> u32 {
+    // SAFETY: forwarded.
+    unsafe { call_win64(f, &[param as u64]) as u32 }
+}
 use super::image::NativeImage;
 use super::teb;
 use crate::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH};
+
+/// The host thread stack under title code. Recompiled code (the arm64 host) keeps its own guest stack, but
+/// every guest call is also a C frame of the host thread, and lifted frames are large.
+fn host_stack(size: usize) -> usize {
+    if cfg!(target_arch = "aarch64") {
+        size.saturating_mul(16).max(64 << 20)
+    } else {
+        size
+    }
+}
 
 /// Calls the image's TLS callbacks with `reason` (`DLL_PROCESS_ATTACH`...)
 /// on the calling thread.
@@ -169,15 +191,26 @@ pub unsafe fn spawn_title_thread_with(
     on_start: impl FnOnce() + Send + 'static,
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> std::io::Result<Thread> {
-    thread::spawn(name, stack_size, move || {
+    let label = thread_label(name, start);
+    thread::spawn(name, host_stack(stack_size), move || {
+        // The title's threads share one name; the label (its start routine) tells them apart in
+        // the host's statistics.
+        thread::set_label(label);
         on_start();
         notify_threads(DLL_THREAD_ATTACH);
         // SAFETY: forwarded from the caller.
         let code = unsafe { call_thread_entry(start, param) };
         notify_threads(DLL_THREAD_DETACH);
         on_exit(code);
+        thread::clear_label();
         code
     })
+}
+
+/// `name` and the thread's start routine: `+rva` in the title image, else its address.
+fn thread_label(name: &str, start: usize) -> String {
+    let (base, end) = victory_platform::watch::image();
+    if (base..end).contains(&start) { format!("{name} +{:#x}", start - base) } else { format!("{name} {start:#x}") }
 }
 
 /// Starts the title: on a thread with the stack size from the image header,
@@ -212,15 +245,22 @@ pub unsafe fn run_entry_with(
         .max(1 << 20);
     teb::set_image_base(image.base());
     victory_platform::watch::set_image(image.base(), image.len());
+    #[cfg(target_arch = "x86_64")]
     super::dump::start();
+    #[cfg(target_arch = "x86_64")]
     super::dump::start_mem_watch();
+    #[cfg(target_arch = "x86_64")]
     super::dump::start_hold_byte();
+    #[cfg(target_arch = "x86_64")]
     super::dump::start_write_trap();
+    #[cfg(target_arch = "x86_64")]
     super::bridge::start_profile();
+    #[cfg(target_arch = "x86_64")]
+    victory_platform::frame::set_title_caller(super::dump::title_caller_rva);
     let dlls = dlls.to_vec();
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));
     let failed = failure.clone();
-    let thread = thread::spawn("title-main", stack, move || {
+    let thread = thread::spawn("title-main", host_stack(stack), move || {
         // SAFETY: forwarded from the caller.
         unsafe {
             for (i, dll) in dlls.iter().enumerate() {
