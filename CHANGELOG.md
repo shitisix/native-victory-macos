@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.2
+
+Numbers say where they were measured (game, oracle, unit test).
+
+### Picture
+
+- Cube and cube-array views: cube shader resource views were created as the whole 2D array while the shader declares a
+  cube, so every cube sample read zeros (environment maps, reflections, ambient light). They are now Metal cube views
+  over 6 or 6N faces. The picture changed in game. Format mapping gained snorm, sint, BC2 sRGB and BC4/BC5 snorm; two
+  counters report unmapped formats and dropped views by reason.
+- Picture switches, all off by default: `VICTORY_SKIP_MOTION_BLUR`, `VICTORY_AMBIENT_ALPHA=<x>`,
+  `VICTORY_REFLECT_MOST=<x>`.
+- `VICTORY_WAIT_PIPELINES=1`: a draw waits up to 2 s for a pipeline that is still compiling. Cold cache, 2 runs: dropped
+  draws 7,328 to 644, median frame 269 ms against 407 ms. Warm frame time is unchanged within noise.
+
+### Shaders and recompiler
+
+- RDNA2 legacy multiply-add (`v_fma_legacy_f32`, `v_fmac_legacy_f32`) is fused in the decoder, interpreter and lowering.
+- LDS atomics that return a value (defrag heap relocation) translate with one console wave at a time instead of being
+  refused.
+- Recompiler: `int3` and `int 0x29` end a path, so a jump table after a call that never returns is not decoded as code.
+
+### Oracle
+
+- Compute judge: per-channel compare (bytes within 1, f16 pairs as f16), an interval verdict for transcendental chains,
+  deterministic seeds, a gate summary (`tools/oracle/gate.py`). 773 shaders: strict 680 pass, interval 693 pass.
+- Interpreter: pixel-shader launch, levels of detail, depth-compare sampling, cube and MSAA images, exact BC decode,
+  null descriptors, image atomics, 16-bit interpolation. An interpreter bug in cube sampling (coordinates taken in
+  [0, 1] instead of [1, 2]) and in `s_andn2_wrexec` is fixed. 70 interpreter tests pass.
+- Pixel-shader judge on real per-draw inputs: 442 shaders, 423 extracted, 386 judged, 301 pass with the interval rule
+  and a filtered-texel tolerance. The gate rule is provisional.
+
+### Memory and stability
+
+- Autorelease pools on every thread that makes Metal objects; a live command-buffer count in the stats line stays at
+  0 to 13 over about 50,000 buffers.
+
+### Known
+
+- Series S reaches the world only with the stable configuration and shows black (upscaler passes refused).
+- Face and hair rendering, and audio, are known issues. Speed work is paused.
+- 15 compute shaders are refused; vertex and mesh shaders are not judged.
+
 ## 0.1 (first curated release of this tree)
 
 Built on the public Native-Victory-macOS history up to its commit 76f1757f. Sections follow the commits of this series.
@@ -51,21 +94,14 @@ Every number says where it was measured (game, replay, unmeasured).
 - Crash family with `VICTORY_SUBMIT_THREAD=1`: about 4 of 21 runs (a title object's first qword overwritten after world
   entry). With `VICTORY_SUBMIT_THREAD=0`, 0 of 8. A thread-affinity stub fix (branch `fx/affinity-mask`, not in this tree) showed no effect on the
   reproducer in an A/B (1 of 4 crashes with it, 2 of 4 without).
-- 15 compute shaders refused and 37 unsupported in the judged frame; graphics shaders (vertex, pixel, mesh) are not
-  judged in this tree.
+- 15 compute shaders refused and 37 unsupported in the judged frame; vertex and mesh shaders are not
+  judged in this tree (pixel shaders are judged from 0.2).
 - Lint debt: `cargo fmt --check` and `cargo clippy -D warnings` do not pass on the macOS target (the upstream base was
   checked on Windows only); the CI jobs for them are advisory.
 - `victory-gpu` and `victory-metal` tests need a Metal device and do not run in CI.
 
 ### TODO (not in this tree yet)
 
-- **Shader judge branch (`fx/judge-main`):** not committed when this tree was built. It carries pixel-shader judging, the
-  order-insensitive compare, image atomics, the cube/MSAA interpreter fix (`s_andn2_wrexec`), `v_interp_*_f16` and
-  `s_round_mode` coverage, and the interpreter checks against Mesa and LLVM. Branches: `fx/interp-cube`,
-  `fx/interp-verify`, `fx/ps-interp-f16`.
-- **Fused legacy multiply-add (`fx/legacy-fmad`):** `v_fma_legacy_f32` and `v_fmac_legacy_f32` are fused on RDNA2;
-  decoder, interpreter and lowering used two roundings. Fixed on the branch (366 translator tests pass, 50 of 50 MATCH),
-  changes 0 of the 34 APPROX shaders.
 - **Upstream main after 76f1757f:** 427 upstream commits are recorded as merged by an `ours` merge, but their changes are
   **not** in the tree. Merge them for real (49 conflicting files at the time of writing).
 - Page watch on the overwritten title object at world entry (crash hunt).

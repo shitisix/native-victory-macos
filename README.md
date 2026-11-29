@@ -28,9 +28,13 @@ run in the world, same session, at least 3 runs per arm.
 | World frame rate, speed switches on | About 3.6 to 3.8 fps (median 262 to 278 ms) | in game, same session as above; -30 % in one session, 1 crash in 4 in the final configuration |
 | Descriptor preparation with `VICTORY_DESC_ONCE=1` | -43 % (26.06 to 14.98 ms), host frame -18 % | replay, 3 runs per arm, outputs identical |
 | Sync crash fix (wait-all) | 0 of 6 runs crashed to world+60 s, was about 8 of 10 | in game |
-| Shader translation, judged on real inputs | 773 shaders of one frame: 642 MATCH, 0 confirmed translator bugs | GFX10 oracle, see [docs/native-host.md](docs/native-host.md) |
+| Compute shaders, judged on real inputs | 773 shaders of one frame: strict compare 680 pass, interval compare (transcendentals within 2 ULP) 693 pass | GFX10 oracle, per-channel compare, see [docs/native-host.md](docs/native-host.md) |
 | Shader translation, synthetic sweep | 2,734 programs: 1,702 MATCH, 0 confirmed translator bugs, 1 interpreter bug (fixed) | interpreter against translator |
-| Graphics shaders (vertex, pixel, mesh) | Not judged by the oracle in this tree | pixel-shader judging is on a branch that is not merged here yet |
+| Pixel shaders, judged on real per-draw inputs | 442 shaders: 423 extracted, 386 judged, 301 pass with the interval rule and a filtered-texel tolerance. The gate rule for pixel shaders is still provisional | oracle, [docs/ps-real-inputs.md](docs/ps-real-inputs.md) |
+| Graphics shaders (vertex, mesh) | Not judged by the oracle in this tree | not started |
+| Cube maps | Fixed: cube and cube-array views are real cube views, they were bound as 2D arrays and read zeros | oracle; fixed picture in game (environment and reflections) |
+| Series S build | Reaches the world only with the stable configuration (submit thread off) and shows black; the upscaler's pipelines are refused | in game, 3.7 fps, CPU bound: Series S does not help speed |
+| Speed work | Paused | see CHANGELOG 0.2 |
 
 The speed gain needs `VICTORY_SUBMIT_THREAD=1`, which still crashes in about 4 of 21 runs. The switches are therefore
 off by default. Speed figures between different sessions, binaries or scenes are not comparable (the same
@@ -80,20 +84,23 @@ Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHA
   HLE memcpy, file, DirectStorage and audio writers were ruled out. With `VICTORY_SUBMIT_THREAD=0` it did not occur in
   8 of 8 runs, but the host is slower.
 - The picture is incomplete: compute shaders that the translator refuses (15 of 773 in the judged frame) leave their
-  work undone, and the graphics shaders have not been judged against the interpreter.
+  work undone, and vertex and mesh shaders have not been judged against the interpreter.
+- Series S build: reaches the world only with the stable configuration and shows black (the upscaler passes are refused).
+- Face and hair rendering and audio are known issues and not worked on yet.
+- Speed work is paused.
 - Float edge cases: denormal handling differs from the console in a few shaders (Metal Shader Converter ignores the
   DXIL flush-to-zero mode, so only per-operation flushing works).
 - The unit tests that run translated shaders on the GPU need a Mac with a working Metal device.
 - Only same-session speed comparisons are meaningful; see the measuring rules in [CONTRIBUTING.md](CONTRIBUTING.md).
-- The shader-judge, interpreter coverage fixes and a fused legacy multiply-add fix are not merged yet (see the TODO
-  in [CHANGELOG.md](CHANGELOG.md)).
+- Upstream main after 76f1757f is recorded as merged but its changes are not in the tree (see the TODO in
+  [CHANGELOG.md](CHANGELOG.md)).
 
 ## Help wanted
 
 - **Crash hunt:** a reproducer exists (`VICTORY_RECORD_NO_TITLE=1`, about 40 % of runs). The writer is title code
   itself; a page watch on the overwritten object at world entry is the next step.
 - **Speed:** the host is bound by one global lock (TITLE). The title's main thread holds it about 125 ms of a frame.
-- **Shaders:** the 15 refused and 37 unsupported compute shaders, graphics shader judging, denormal rules.
+- **Shaders:** the 15 refused and 37 unsupported compute shaders, vertex and mesh shader judging, the pixel-shader gate rule, denormal rules.
 - **Testers:** runs on other Macs (8 GB to 128 GB), macOS 15 to 27, with the profiler on (`VICTORY_PROFILE=1`).
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -163,7 +170,7 @@ in (see each commit body): Bahadir (arm64 jump-table recovery, native host, inpu
 
 | Source | What it gave us |
 | --- | --- |
-| pragyaangaur/VIctory-macOS: 0c92fc36 and 6403a071 | RDNA2 `v_fma_legacy_f32` and `v_fmac_legacy_f32` are fused (confirmed in AMD's ISA XML and `llvm-mc`); fix not merged here yet. |
+| pragyaangaur/VIctory-macOS: 0c92fc36 and 6403a071 | RDNA2 `v_fma_legacy_f32` and `v_fmac_legacy_f32` are fused (confirmed in AMD's ISA XML and `llvm-mc`); fixed in this tree (CHANGELOG 0.2). |
 | pragyaangaur/VIctory-macOS: 4a53da72 (#2306), 720a6450, c52c59aa, 9ece6503, 6c682873, 51b1d12b | Structuriser fix for no-colour-output pixel shaders; a no-draw bench switch; the span refresh bug in copy spans; XMem physical page numbers that alias past 25 bits; early depth/stencil; the 512 MiB raw-view limit. Read and checked against our code. |
 | Marvisak/VIctory: d0fa75e (`VICTORY_RELAX_FLOAT`) | Dropping the console's exact float rules per pass; per-pass numbers guided where Metal time goes. Not implemented. |
 | victory-fork (fxceless; darkworldhm's fork): `ir::whole_sections`, `ir::without_skips`, cbb50b8 | The model for our section lowering (idea, our code), and: a null texture UAV takes the title's view dimension. |
