@@ -18,12 +18,16 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
 pub const VIEW_STRIDES: u8 = 255;
 /// The bits of a view-stride table dword holding the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
 /// In a view-stride table dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// A view (buffer or texture) of a 16-bit float format (`R16_FLOAT`, `R16G16_FLOAT`,
+/// `R16G16B16A16_FLOAT`): stores to it round their float channels to nearest even in the
+/// shader, as the host's own f32->f16 conversion of a store does not (Metal rounds toward zero).
+pub const VIEW_F16: u32 = 1 << 29;
 /// Where the title-memory page table is bound: `t0` (a raw root SRV) in
 /// this space (see `emit` "Title memory").
 pub const MEMORY_SPACE: u32 = 2;
@@ -65,6 +69,9 @@ pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_AT + 4 * ATOMIC_LOCKS;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// `ForceEarlyDepthStencil`: depth and stencil are tested before the
+    /// pixel shader runs (no `SFI0` feature bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
@@ -73,6 +80,8 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const INT64: u64 = 1 << 20;
+    /// `SV_Barycentrics` in a pixel program's inputs.
+    pub const BARYCENTRICS: u64 = 1 << 22;
     pub const ATOMIC64_TYPED: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
@@ -147,6 +156,8 @@ pub(crate) struct Shader {
     /// are marked, `emit` "Read marks"), and those the instruction being
     /// lowered uses.
     pub texture_index: std::collections::HashMap<V, V>,
+    /// Heap index of each unordered texture view handle (for [`VIEW_F16`]).
+    pub store_index: std::collections::HashMap<V, V>,
     pub texture_reads: Vec<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
@@ -218,6 +229,7 @@ impl Shader {
             view_writes: None,
             view_index: std::collections::HashMap::new(),
             texture_index: std::collections::HashMap::new(),
+            store_index: std::collections::HashMap::new(),
             texture_reads: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
@@ -597,6 +609,10 @@ impl Shader {
         if !sampler && (kind == 10 || props.0 & 0x1000 != 0 && (11..=12).contains(&kind)) {
             self.view_index.insert(h, index);
         }
+        // Unordered texture views (kinds 1-9), stored to.
+        if !sampler && props.0 & 0x1000 != 0 && (1..=9).contains(&kind) {
+            self.store_index.insert(h, index);
+        }
         // Texture shader views (kinds 1-9).
         if !sampler && props.0 & 0x1000 == 0 && (1..=9).contains(&kind) {
             self.texture_index.insert(h, index);
@@ -606,6 +622,7 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        self.m.split_waits();
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The instruction graph is final. Adding metadata below can still retain globals.
@@ -991,6 +1008,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::BARYCENTRICS != 0 {
+            features |= 0x2_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

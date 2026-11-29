@@ -56,6 +56,40 @@ pub struct Program {
     /// a lane mask of its own, the threads the dispatch launches, not every
     /// lane.
     pub thread_counts: bool,
+    /// The structure takes an `s_*_saveexec` destination for a copy of the EXEC it read
+    /// (`structure::Lanes::unchanged`). Off on the first try: a retry turns it on for a program
+    /// refused at a lane-mask join ([`crate::emit::translate_with`]).
+    pub saveexec_copies: bool,
+    /// A 16-bit wave sum across the two halves of a console wave is made as the console makes it
+    /// (`lower::Lower::shape`, `Shape::Half`). Off on the first try: a retry turns it on for a
+    /// program refused for such a sum ([`crate::emit::emit_with`]).
+    pub exact_half_sums: bool,
+    /// [`crate::emit::Options::wave_slot_merges`], set by `emit_with`.
+    pub slot_merges: Vec<(u32, [crate::emit::SlotMerge; 2])>,
+    /// Exchanges between host waves may also go in blocks every thread of the group runs once
+    /// or none does, behind branches on the group's uniform values (`lower::group_once_blocks`).
+    /// Off on the first try, like `saveexec_copies`.
+    pub uniform_branches: bool,
+    /// The two halves of a console wave may wait for each other in divergent code
+    /// (`lower::meet`). Off on the first try; the retry that sets `uniform_branches` sets it.
+    pub meet_halves: bool,
+    /// With `uniform_branches`: a `v_readfirstlane_b32` of a buffer load at one address for every
+    /// lane, in a block every thread runs once and with no write of the group before it since a
+    /// barrier, is the same in every wave of the group, with a group barrier after it
+    /// (`lower::uniform_first_lanes`); and a branch on the lanes inside a loop the group runs
+    /// together keeps it so (`lower::group_once_blocks`). Off on the first try; set only by the
+    /// last retry of [`crate::emit::emit_with`], so that what translated before is made as before.
+    pub uniform_loads: bool,
+    /// With `uniform_branches`: a block on a cycle is one every thread of the group runs as often
+    /// as the others when it is control dependent on no branch but those on the group's uniform
+    /// values (`lower::group_once_blocks`), whatever the branches inside the cycle that it does
+    /// not depend on do. Off but in the last retry ([`crate::emit::emit_with`]).
+    pub dependent_cycles: bool,
+    /// With `meet_halves`: a branch on the group's uniform values (`lower::group_uniform_branches`)
+    /// opens no region where the halves meet (`lower::meet::meet_regions`), so the divergent
+    /// regions inside it are not dropped as nested in it. Off but in the last retry, with
+    /// `dependent_cycles`.
+    pub uniform_regions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +374,14 @@ pub fn build_bounded(
         blocks,
         inputs,
         thread_counts: false,
+        saveexec_copies: false,
+        exact_half_sums: false,
+        slot_merges: Vec::new(),
+        uniform_branches: false,
+        meet_halves: false,
+        uniform_loads: false,
+        dependent_cycles: false,
+        uniform_regions: false,
     })
 }
 

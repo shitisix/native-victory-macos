@@ -43,6 +43,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: an internal global the program writes (a thread's own array), not a constant.
+    mutable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -187,6 +189,16 @@ struct Func {
     body: bool,
 }
 
+/// A call as written ([`Module::written_call_places`]).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct WrittenCall {
+    pub name: String,
+    pub block: usize,
+    pub place: usize,
+    pub args: Vec<(Option<i64>, Option<usize>)>,
+}
+
 /// A metadata node operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
@@ -213,6 +225,17 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: Map<V, (V, V)>,
+    /// Waits made into loops last ([`Module::wait_here`]): block, place in its body, the wait.
+    waits: Vec<(usize, usize, Wait)>,
+}
+
+/// A thread's wait until two group-shared counters both reach `target` (unsigned), polling at
+/// most `bound` times ([`Module::wait_here`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wait {
+    pub counters: [V; 2],
+    pub target: V,
+    pub bound: u32,
 }
 
 impl Module {
@@ -346,8 +369,75 @@ impl Module {
             ptr,
             space,
             init: None,
+            mutable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// An internal global of type `ty` in address space 0 that the program reads and writes, of
+    /// undefined content at the start (HLSL's `static` array, each thread its own).
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let init = self.undef(ty);
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].mutable = true;
+        }
+        g
+    }
+
+    /// A wait at the end of `block` as it is now: what is added to the block later runs after
+    /// it. The block is split there into a polling loop when the module is done
+    /// ([`Module::split_waits`]), so that lowering can go on adding to the block it is in.
+    pub fn wait_here(&mut self, block: usize, wait: Wait) {
+        let at = self.blocks[block].body.len();
+        self.waits.push((block, at, wait));
+    }
+
+    /// Makes each [`Module::wait_here`] a loop: the block's body from the wait on and its
+    /// terminator move to a new block, entered when both counters reach the target (or the
+    /// bound is spent); the phis that named the block as a predecessor name the new block.
+    /// The last wait of a block first, so that each split leaves the earlier places as they were.
+    pub fn split_waits(&mut self) {
+        let mut waits = std::mem::take(&mut self.waits);
+        waits.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (b, at, w) in waits {
+            let head = self.new_block();
+            let after = self.new_block();
+            let tail = self.blocks[b].body.split_off(at);
+            self.blocks[after].body = tail;
+            self.blocks[after].term = self.blocks[b].term.take();
+            for inst in &mut self.insts {
+                if let Op::Phi(incoming) = &mut inst.op {
+                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == b) {
+                        *from = after;
+                    }
+                }
+            }
+            self.blocks[b].term = Some(Term::Br(head));
+            let i32t = self.type_of(w.target);
+            let spins = self.phi(head, i32t);
+            let zero = self.i32(0);
+            let [x, y] = w.counters.map(|c| self.atomic(head, Rmw::Or, c, zero));
+            let x_in = self.cmp(head, pred::IUGE, x, w.target);
+            let y_in = self.cmp(head, pred::IUGE, y, w.target);
+            let both = self.bin(head, Bin::And, x_in, y_in);
+            let one = self.i32(1);
+            let next = self.bin(head, Bin::Add, spins, one);
+            let bound = self.i32(w.bound);
+            let spent = self.cmp(head, pred::IUGE, next, bound);
+            let stop = self.bin(head, Bin::Or, both, spent);
+            self.terminate(head, Term::CondBr(stop, after, head));
+            self.set_phi(spins, vec![(zero, b), (next, head)]);
+        }
+    }
+
+    /// Makes every block that returns branch to `to` instead.
+    pub fn returns_to(&mut self, to: usize) {
+        for b in &mut self.blocks {
+            if matches!(b.term, Some(Term::Ret)) {
+                b.term = Some(Term::Br(to));
+            }
+        }
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -653,6 +743,49 @@ impl Module {
             .collect()
     }
 
+    /// The calls [`Module::write`] writes of functions whose name starts
+    /// with `prefix`, in order: the name, the block, the call's place among
+    /// the instructions written, and per argument after the opcode its
+    /// integer constant, if it is one, and the place of the instruction that
+    /// made it, if one did.
+    #[cfg(test)]
+    pub fn written_call_places(&self, prefix: &str) -> Vec<WrittenCall> {
+        let plan = self.plan();
+        let mut place = vec![None; self.insts.len()];
+        let mut calls = Vec::new();
+        let mut next = 0usize;
+        for &b in &plan.layout {
+            let block = &self.blocks[b];
+            for &i in block.phis.iter().chain(&block.body).filter(|&&i| plan.live[i as usize]) {
+                place[i as usize] = Some(next);
+                if let Op::Call(f, _) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name.starts_with(prefix)
+                {
+                    calls.push((b, i));
+                }
+                next += 1;
+            }
+        }
+        calls
+            .into_iter()
+            .map(|(block, i)| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { unreachable!("a call") };
+                WrittenCall {
+                    name: self.funcs[*f as usize].name.clone(),
+                    block,
+                    place: place[i as usize].expect("written"),
+                    args: args[1..]
+                        .iter()
+                        .map(|&a| match a {
+                            V::Inst(d) => (None, place[d as usize]),
+                            _ => (self.int_value(a), None),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
     /// The globals and functions [`Module::write`] declares, each kept
     /// one's new index and their number: functions declared and not called,
     /// and constant globals nothing reads, are left out (the validator
@@ -850,7 +983,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.mutable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

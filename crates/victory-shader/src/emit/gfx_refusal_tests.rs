@@ -260,7 +260,7 @@ pub(super) fn computed_subword_test_shader(op: u32, bounds: u32) -> super::HostS
         inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
         atomic_locks: false, bias_as_gradients: false, narrow_waves: false,
         wave32_host: false, zero_copy_memory: true, view_marks: false,
-        rect_list: false, copy_params: [0; 32],
+        rect_list: false, copy_params: [0; 32], meet_past_barriers: false, wave64_as_wave32: false,
     }).unwrap();
     super::HostShader {
         stage: HwStage::Cs, dxil: l.dxil, splits: l.splits, table_entries: l.table_entries,
@@ -350,6 +350,7 @@ fn lower_ps(
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
     })
 }
 
@@ -393,6 +394,7 @@ fn lower_vs(
         view_marks: false,
         rect_list,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
     })
 }
 
@@ -1723,8 +1725,8 @@ fn refusal6_all_42_vertex_fetch_formats_and_partial_loads_lower() {
 #[test]
 fn refusal6_unsupported_vertex_fetch_formats_remain_refused() {
     let bad_tbuffer: &[(u8, u32, &str)] = &[
-        (58, 4, "8_8_8_8 Uscaled"),
-        (59, 4, "8_8_8_8 Sscaled"),
+        (9, 1, "16 Uscaled"),
+        (10, 1, "16 Sscaled"),
         (44, 4, "2_10_10_10 Unorm (low 2-bit)"),
         (43, 3, "10_11_11 Float (reversed)"),
         (54, 4, "10_10_10_2 Uint"),
@@ -1849,6 +1851,7 @@ fn store_cs(dwords: u8, setup: &[u32], store: [u32; 2]) -> Result<Lowered, Shade
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
     })
 }
 
@@ -2265,6 +2268,7 @@ fn computed_descriptor_cs(computed: bool) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
     })
 }
 
@@ -2357,6 +2361,7 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
         view_marks: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
     })
 }
 
@@ -2368,6 +2373,88 @@ fn indexed_table_buffers_without_a_stride_use_the_view_stride_table() {
     for stride in [0, 16] {
         let l = indexed_srv_cs(stride).unwrap_or_else(|e| panic!("stride {stride}: {e}"));
         assert!(!l.dxil.is_empty());
+    }
+}
+
+/// A compute program storing a byte or half (`store`: its MUBUF dword 0) of v0 by index and by
+/// offset (v1 and v2) into a table UAV of `stride`-byte elements.
+fn sub_dword_store_by_index_cs(store: u32, stride: u32) -> Result<Lowered, ShaderError> {
+    let words = [
+        0xBE8C_0302u32, // s_mov_b32 s12, s2
+        0xBE8D_0380,    // s_mov_b32 s13, 0
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x2C02_0081, // v_lshrrev_b32 v1, 1, v0
+        0x3604_0081, // v_and_b32 v2, 1, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        store,
+        0x8004_0001, // buffer_store_* v0, v[1:2], s[16:19], 0 idxen offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 2,
+            slot: 2,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 2,
+            slot: 2,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+        code: bytes_of(&words),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
+    })
+}
+
+/// A byte or half stored by index into a structured UAV (stride a multiple of 4) lowers, as two
+/// atomics on the element's dword; without a usable stride it stays refused.
+#[test]
+fn sub_dword_buffer_stores_by_index_lower() {
+    for (store, what) in [(0xE068_3000u32, "short"), (0xE060_3000, "byte")] {
+        for stride in [2, 4, 16, 64] {
+            let l = sub_dword_store_by_index_cs(store, stride)
+                .unwrap_or_else(|e| panic!("{what} stride {stride}: {e}"));
+            assert!(!l.dxil.is_empty());
+        }
+        // A byte lies in any stride; a half only in an even one.
+        let refused = sub_dword_store_by_index_cs(store, 3).err().map(|e| e.to_string());
+        assert_eq!(refused.is_some(), what == "short", "{what}: stride 3: {refused:?}");
     }
 }
 
@@ -2754,6 +2841,9 @@ fn whole_wave_sections_refuse_unmodeled_effects_at_the_instruction() {
         ("ds_write_b32", &[0xD834_0000, 0x0000_0001]),
         ("s_barrier", &[0xBF8A_0000]),
         ("s_setreg_imm32_b32", &[0xBA80_0881, 3]), // change FP rounding mode
+        ("s_movreld_b32", &[0xBE86_3007]),         // s_movreld_b32 s[6 + m0], s7
+        // An EXEC write the simulation does not read: the section cannot replay it.
+        ("s_andn2_b32", &[0x8A7E_037E]), // s_andn2_b32 exec_lo, exec_lo, s3
     ] {
         let err = whole_wave_product(step).err();
         assert!(
@@ -2761,7 +2851,22 @@ fn whole_wave_sections_refuse_unmodeled_effects_at_the_instruction() {
             "{name}: {err:?}"
         );
     }
+    // Scalar ALU operations are register operations: the scalar ALU does not look at EXEC.
+    // One whose result nothing reads leaves the translation as it was.
+    let product = whole_wave_product(&[]).expect("pure wave product");
+    for (name, step) in [
+        ("s_lshr_b32", &[0x9006_8402][..]), // s_lshr_b32 s6, s2, 4
+        ("s_lshl_b32", &[0x8F06_8402]),     // s_lshl_b32 s6, s2, 4
+        ("s_sub_i32", &[0x8186_0302]),      // s_sub_i32 s6, s2, s3
+        ("s_bfe_u32", &[0x9386_FF02, 0x0004_0008]), // s_bfe_u32 s6, s2, 0x40008
+        ("s_cmp_gt_u32", &[0xBF08_8402]),   // s_cmp_gt_u32 s2, 4
+        ("s_cselect_b32", &[0x8506_8384]),  // s_cselect_b32 s6, 4, 3
+    ] {
+        let shader = whole_wave_product(step).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(shader.dxil, product.dxil, "{name}");
+    }
 }
+
 
 /// A wave64 compute program of `threads` lanes with five root-constant SGPRs (`s[2:3]` an
 /// address), through `emit_with` as `translate_with` runs it on a 32-lane host.
@@ -2817,12 +2922,156 @@ fn a_lane_read_behind_an_exec_branch_translates_in_lockstep() {
 }
 
 #[test]
-fn divergent_readlane_in_a_two_wave_group_is_refused() {
-    // Only local IDs 0..40 enter the branch. They should all read 1035 from lane 35;
-    // the second console wave skips the branch and cannot join a group-wide barrier.
-    let err = emit_wave64_cs(LOCKSTEP_READLANE, 128, false).err();
-    assert!(
-        matches!(err, Some(ShaderError::Unsupported { what: super::lower::DIVERGENT_EXCHANGE, .. })),
-        "expected a divergent exchange refusal, got {err:?}",
-    );
+fn divergent_readlane_in_a_two_wave_group_is_made_again_without_the_skip() {
+    // Only local IDs 0..40 enter the branch. They should all read 1035 from lane 35; the second
+    // console wave skips the branch, so the halves cannot meet in it, and the fast path refuses
+    // it. The skip only saves work (what the branch does is masked by EXEC, and `s6` is not read
+    // after it): made again without it (`emit::rejoin`), every lane runs the branch under EXEC
+    // and the exchange is where the whole group arrives (on the GPU:
+    // `split_wave_tests::a_lane_read_behind_an_exec_branch_runs_in_lockstep`).
+    if let Err(e) = emit_wave64_cs(LOCKSTEP_READLANE, 128, false) {
+        panic!("{e}");
+    }
+}
+
+/// A guessed wave64 pixel shader whose waterfall loop reads an unshifted descriptor index with
+/// `v_readfirstlane_b32`, shifts it in 64-bit SALU (`s_lshl_b32` + `s_lshr_b32` + `s_addc_u32`)
+/// onto an undeclared SM 6.6 `ResourceHeap` SGPR, and loads from it translates on `wave32_host`
+/// without refusing on `"a descriptor outside the heaps"`, `"an address into a descriptor heap
+/// with an untracked high half"`, or `"a cross-lane operation outside compute"`.
+#[test]
+fn guessed_wave64_pixel_salu_shifted_heap_waterfall_translates() {
+    let code = [
+        0xBEFC_0380u32, // s_mov_b32 m0, 0
+        0xC80A_0002,    // v_interp_mov_f32 v2, p0, attr0.x
+        0xBE96_047E,    // s_mov_b64 s[22:23], exec
+        0xBE98_047E,    // s_mov_b64 s[24:25], exec
+        0x7E28_0502,    // loop: v_readfirstlane_b32 s20, v2
+        0x7DA4_0414,    // v_cmpx_eq_u32 exec, s20, v2
+        0x8F0E_8514,    // s_lshl_b32 s14, s20, 5
+        0x900F_9B14,    // s_lshr_b32 s15, s20, 27
+        0x800C_0E0A,    // s_add_u32 s12, s10, s14
+        0x820D_0F80,    // s_addc_u32 s13, 0, s15
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_0000,
+        0x8004_0300, // buffer_load_dword v3, off, s[16:19], 0
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE98_3A18, // s_andn2_wrexec_b64 s[24:25], s[24:25]
+        0xBF89_FFF2, // s_cbranch_execnz -> loop
+        0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+        0xF800_180F,
+        0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let c = graphics::container(HwStage::Ps, &bytes_of(&code), &[0u8; 0x10]).unwrap();
+    let options = Options {
+        wave32_host: true,
+        zero_copy_memory: true,
+        ..Options::default()
+    };
+    let shader = translate_with(&c, options).unwrap();
+    assert!(shader.heap);
+
+    // Control-flow joined heap address (`s4 = s10 + 0x20, s5 = 0` on one arm and
+    // `s4 = s10 + s9, s5 = s_addc_u32(0, 0)` on the other arm) also translates cleanly.
+    let mut meta = [0u8; 0x30];
+    meta[12..15].copy_from_slice(&[0x40, 0, 1]);
+    meta[0x10] = 0x41;
+    meta[0x14] = 2; // Constants in s9 (user_data 9, slot 0)
+    meta[0x25] = 9;
+    let joined_code = [
+        0xBE8C_030Au32, // s_mov_b32 s12, s10
+        0xBE8D_0380,    // s_mov_b32 s13, 0
+        0xF408_0606,
+        0xFA00_0000, // s_load_dwordx4 s[24:27], s[12:13], 0x0 (establishes ResourceHeap s10)
+        0xBF06_8009, // s_cmp_eq_u32 s9, 0
+        0xBF84_0003, // s_cbranch_scc0 -> else (+3 dwords)
+        0x8004_A00A, // s_add_u32 s4, s10, 32
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBF82_0002, // s_branch -> join (+2 dwords)
+        0x8004_090A, // else: s_add_u32 s4, s10, s9
+        0x8205_8080, // s_addc_u32 s5, 0, 0
+        0xF408_0402,
+        0xFA00_0000, // join: s_load_dwordx4 s[16:19], s[4:5], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE030_0000,
+        0x8004_0200, // buffer_load_dword v2, off, s[16:19], 0
+        0xE030_0000,
+        0x8006_0300, // buffer_load_dword v3, off, s[24:27], 0
+        0x0604_0702, // v_add_f32 v2, v2, v3
+        0xF800_180F,
+        0x0202_0202, // exp mrt0 v2, v2, v2, v2 done vm
+        0xBF81_0000, // s_endpgm
+    ];
+    let cj = graphics::container(HwStage::Ps, &bytes_of(&joined_code), &meta).unwrap();
+    let sj = translate_with(&cj, options).unwrap();
+    assert!(sj.heap);
+}
+#[test]
+fn scaled_byte_vertex_fetches_lower_with_integer_inputs() {
+    for (format, channels, name, comp) in [
+        (3, 1, "VBB1", 5), (4, 1, "VBC1", 4),
+        (16, 2, "VBB2", 5), (17, 2, "VBC2", 4),
+        (58, 4, "VBB4", 5), (59, 4, "VBC4", 4),
+    ] {
+        for count in 1..=channels {
+            for rect in [false, true] {
+                for wave64 in [false, true] {
+                    let code = tbuffer_fetch_vs(format, count);
+                    let out = lower_vs(&code, wave64, vertex_table_layout(), rect).unwrap();
+                    let inputs = parsed_isg1(&out.dxil);
+                    let elements: Vec<_> = inputs.iter().filter(|e| e.name == name).collect();
+                    assert_eq!(elements.len(), if rect { 3 } else { 1 });
+                    for e in elements {
+                        assert_eq!(e.comp, comp);
+                        assert_eq!(u32::from(e.cols), channels);
+                    }
+                }
+            }
+        }
+        if channels < 4 {
+            let code = tbuffer_fetch_vs(format, channels + 1);
+            assert!(lower_vs(&code, true, vertex_table_layout(), false).is_err());
+        }
+    }
+}
+
+/// An SGPR joined after an EXEC skip, read only ANDed with EXEC, in a program the lockstep path
+/// translates (there every join is uniform and an SGPR join is taken as a number): on the edge
+/// the skip takes EXEC is empty, so what the SGPR holds there is not needed. Here its low dword
+/// is data and its high dword what a mask left; in the title's programs it was a
+/// descriptor's dwords left over. It was refused as "a lane-mask join of an untracked mask: data
+/// whose high dword is not known" (a world lighting pass of #258, with 27 other compute programs).
+#[test]
+fn a_join_read_only_with_exec_needs_nothing_from_an_exec_skip() {
+    const SKIP: &[u32] = &[
+        0xD4C4_000A,
+        0x0202_0090, // v_cmp_gt_u32 s[10:11], 16, v0
+        0xBE8A_0385, // s_mov_b32 s10, 5 (data; s11 keeps the mask's high dword)
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A06_00FF,
+        0x0000_03E8, // v_add_nc_u32 v3, 1000, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE86_246A, // s_and_saveexec_b64 s[6:7], vcc
+        0xBF88_0005, // s_cbranch_execz SKIP
+        0xD760_0008,
+        0x0201_4703, // v_readlane_b32 s8, v3, 35 (refused on the fast path: lockstep)
+        0x7E04_0208, // v_mov_b32 v2, s8
+        0xD4C4_000A,
+        0x0202_0088, // v_cmp_gt_u32 s[10:11], 8, v0 (a mask on this path only)
+        0x878C_7E0A, // SKIP: s_and_b64 s[12:13], s[10:11], exec
+        0x88FE_067E, // s_or_b64 exec, exec, s[6:7]
+        0x87FE_7E0C, // s_and_b64 exec, s[12:13], exec
+        0x4A04_0487, // v_add_nc_u32 v2, 7, v2
+        0x88FE_067E, // s_or_b64 exec, exec, s[6:7]
+        0xDC70_8000,
+        0x0002_0201, // global_store_dword v1, v2, s[2:3]
+        0xBF81_0000, // s_endpgm
+    ];
+    if let Err(e) = emit_wave64_cs(SKIP, 64, false) {
+        panic!("{e}");
+    }
 }

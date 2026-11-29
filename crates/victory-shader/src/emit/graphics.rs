@@ -76,6 +76,53 @@ pub fn container(stage: HwStage, code: &[u8], meta: &[u8]) -> Result<Vec<u8>, Sh
     Ok(dxbc::build(&parts))
 }
 
+/// A float element of a stream vertex shader's signature ([`stream_vertex_container`]):
+/// `channels` components; an input arrives in VGPRs from `reg`, a parameter is exported as
+/// `exp param<reg>`.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamElement<'a> {
+    pub name: &'a str,
+    pub index: u32,
+    pub channels: u8,
+    pub reg: u8,
+}
+
+/// A container of a vertex shader that is not guessed, as a stream pipeline hands one over: the
+/// console program (`crate::native::vertex_part`) and signatures with `inputs` (rows in order,
+/// loaded by the fetch shader) and `SV_Position` (`exp pos0`) then `params` (rows in order). For
+/// tests and tools.
+pub fn stream_vertex_container(code: &[u8], inputs: &[StreamElement], params: &[StreamElement]) -> Vec<u8> {
+    use crate::native::{Usage, VsInput, VsOutput};
+    let element = |name: &str, index: u32, kind: u8, row: usize, channels: u8| SigElement {
+        name: name.into(),
+        index,
+        kind,
+        comp: 9,
+        interp: 0,
+        row: Some(row as u32),
+        col: 0,
+        cols: channels,
+        usage: (1 << channels) - 1,
+        half: false,
+    };
+    let ins: Vec<SigElement> = inputs.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row, e.channels)).collect();
+    let mut outs = vec![element("SV_Position", 0, 3, 0, 4)];
+    outs.extend(params.iter().enumerate().map(|(row, e)| element(e.name, e.index, 0, row + 1, e.channels)));
+    let vs_inputs: Vec<VsInput> = inputs
+        .iter()
+        .enumerate()
+        .map(|(row, e)| VsInput { usage: Usage::Generic, row: row as u8, mask: (1 << e.channels) - 1, vgpr: e.reg })
+        .collect();
+    let vs_outputs: Vec<VsOutput> = params
+        .iter()
+        .enumerate()
+        .map(|(row, e)| VsOutput { usage: Usage::Generic, row: row as u8 + 1, param: e.reg, fp16: false, pack2: false })
+        .collect();
+    let part = crate::native::vertex_part(code, &vs_inputs, &vs_outputs);
+    let (isg, osg) = (signature(&ins, true), signature(&outs, false));
+    dxbc::build(&[(FourCC::DXIL, &part), (FourCC::ISG1, &isg), (FourCC::OSG1, &osg)])
+}
+
 /// The program of an `FSPG` part.
 pub fn program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let (stage, code_len, meta_len) =
@@ -1620,6 +1667,30 @@ mod tests {
         let c = container(HwStage::Ps, &words(&code), &meta_with(&[])).unwrap();
         let options = super::super::Options { wave32_host: true, ..Default::default() };
         super::super::translate_with(&c, options).unwrap();
+    }
+
+    #[test]
+    fn pixel_compares_with_16bit_dpp_and_row_bank_masks() {
+        let options = super::super::Options { wave32_host: true, ..Default::default() };
+        for cmp in [
+            [0x7D98_04FA, 0xFF4C_4E02], // v_cmp_gt_f16 vcc, v2, -v2 quad_perm:[2,3,0,1] bound_ctrl:1 fi:1
+            [0x7D12_04FA, 0xFF00_4E02], // v_cmp_lt_i16 vcc, v2, v2 quad_perm:[2,3,0,1] (bound_ctrl:0, fi:0)
+            [0x7D58_04FA, 0x5300_4E02], // v_cmp_gt_u16 vcc, v2, v2 quad_perm:[2,3,0,1] row_mask:0x5 bank_mask:0x3
+            [0x7C08_04FA, 0x5300_4E02], // v_cmp_gt_f32 vcc, v2, v2 quad_perm:[2,3,0,1] row_mask:0x5 bank_mask:0x3
+        ] {
+            let code = [
+                0x7E04_02FF, 0x0000_3C00, // v_mov_b32 v2, 0x3c00 (1.0f16)
+                0x7D82_0081, // v_cmp_lt_u32 vcc, 1, v0
+                0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc (guards the DPP compare)
+                cmp[0], cmp[1],
+                0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+                0xD501_0003, 0x01A9_E480, // v_cndmask_b32 v3, 0, 1.0, vcc
+                0xF800_180F, 0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+                ENDPGM,
+            ];
+            let c = container(HwStage::Ps, &words(&code), &meta_with(&[])).unwrap();
+            super::super::translate_with(&c, options).unwrap();
+        }
     }
 
     /// The title's G-buffer mesh programs test a uniform value as a lane mask: in the lanes of

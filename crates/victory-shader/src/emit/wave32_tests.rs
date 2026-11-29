@@ -104,6 +104,18 @@ fn lowered(
     lds: bool,
     wave32_host: bool,
 ) -> Result<Lowered, crate::ShaderError> {
+    lowered_with(words, lanes, lds, wave32_host, false)
+}
+
+/// [`lowered`]; with `zero_copy`, buffer descriptors built around title memory addresses read
+/// that memory (`zero_copy_memory`, as the host's compute programs are made).
+fn lowered_with(
+    words: &[u32],
+    lanes: u32,
+    lds: bool,
+    wave32_host: bool,
+    zero_copy: bool,
+) -> Result<Lowered, crate::ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: true,
@@ -118,7 +130,7 @@ fn lowered(
     };
     let p = ir::build(&native.code, true, 256).unwrap();
     let st = structure::structure(&p).unwrap();
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let res = resource::track_graphics(&p, &native.layout, native.stage, Some(&st), zero_copy).unwrap();
     let io = io::raise(&p, &native).unwrap();
     let l = lower::lower(&Parts {
         native: &native,
@@ -134,9 +146,10 @@ fn lowered(
         bias_as_gradients: false,
         narrow_waves: false,
         wave32_host,
-        zero_copy_memory: false,
+        zero_copy_memory: zero_copy,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })?;
     // VICTORY_DUMP_DXIL=<dir>: keep the containers, to run Apple's converter on.
@@ -266,8 +279,11 @@ fn lds_a_wave_shares_unsynced_in_divergent_code_is_refused() {
 
 #[test]
 fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
-    // `v_readfirstlane` reads each host wave's own first lane (0 and 32 here), so a branch on
-    // what it gives can split the console wave: the halves would not meet at a barrier.
+    // `v_readfirstlane` reads the console wave's first lane in both halves since #254, through an
+    // exchange of its own (its 4 barriers below). The branch analysis still counts an SCC made from
+    // one as split (`split_scc`, which the per-half read of mesh programs needs), so nothing after
+    // the branch exchanges: the `v_readlane` there gets none of its own (its value, unused here, is
+    // dropped), and LDS behind the branch gets no barrier.
     const FIRST: [u32; 3] = [
         0x7E04_0500, // v_readfirstlane_b32 s2, v0
         0xBF06_8002, // s_cmp_eq_u32 s2, 0
@@ -281,7 +297,7 @@ fn a_branch_on_a_first_lane_read_is_not_uniform_across_the_halves() {
         S_ENDPGM,
     ]);
     let l = host32(&readlane, 64);
-    assert_eq!((l.barriers, l.exchanges), (0, false));
+    assert_eq!((l.barriers, l.exchanges), (4, true));
     // LDS written and read behind such a branch (over 6 words): no barrier fits.
     let mut lds = FIRST.to_vec();
     lds[2] = 0xBF84_0006; // s_cbranch_scc0 6
@@ -439,4 +455,195 @@ fn permlane16_and_permlanex16_lower_within_host32_half() {
     assert_eq!(l.wave_size, Some(32));
     // Both stay within the 32-lane half, so no cross-half LDS exchange barriers are needed.
     assert_eq!(l.barriers, 0);
+}
+
+/// A whole-wave sum of the lanes below 40 (`WaveActiveSum(lane)` in an `if`), combined into lane
+/// 63, read with `v_readlane_b32 s10, v1, 63` and shifted with `s_lshr_b32 s11, s10, 4` inside
+/// the section, `s11` written to LDS by every lane after the `if`. `read` is the readlane's
+/// second word, `step` the scalar step.
+fn sum_shifted(read: u32, step: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+        0xD501_0001,
+        0x0022_0080, // v_cndmask_b32_e64 v1, 0, v0, s[8:9]
+    ];
+    for ctrl in [0xFF00_B101, 0xFF00_4E01, 0xFF01_4101, 0xFF01_4001] {
+        w.extend([0x4A02_02FA, ctrl]); // v_add_nc_u32_dpp v1, v1, v1 (quad perms, mirrors)
+    }
+    w.extend([
+        0xD778_0002,
+        0x0305_8301, // v_permlanex16_b32 v2, v1, -1, -1
+        0x4A02_0501, // v_add_nc_u32 v1, v1, v2
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xD760_0006,
+        0x0001_0101, // v_readlane_b32 s6, v1, 0
+        0xD761_0002,
+        0x0001_7E06, // v_writelane_b32 v2, s6, 63
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_000A,
+        read, // v_readlane_b32 s10, v1, <lane>
+    ]);
+    w.extend_from_slice(step);
+    w.extend([
+        0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+        0x88FE_047E, // s_or_b64 exec, exec, s[4:5]
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E04_020B, // v_mov_b32 v2, s11
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        S_ENDPGM,
+    ]);
+    w
+}
+
+const LANE_63: u32 = 0x0001_7F01;
+const S_LSHR_S11_S10_4: u32 = 0x900B_840A;
+const S_MOV_S11_S10: u32 = 0xBE8B_030A;
+
+/// A scalar operation on a whole-wave reduction inside the section is scalar arithmetic on the
+/// lowered reduction: the shift is there, on the 64-lane host and split over two 32-lane waves
+/// (`victory-gpu` `split_wave_tests::a_whole_wave_sum_shifted_inside_the_section_reaches_every_lane`
+/// runs it).
+#[test]
+fn a_scalar_shift_of_a_whole_wave_sum_lowers_after_the_sum() {
+    for host32 in [false, true] {
+        let shifted = lowered(&sum_shifted(LANE_63, &[S_LSHR_S11_S10_4]), 64, true, host32)
+            .unwrap_or_else(|e| panic!("host32 {host32}: {e}"));
+        let moved = lowered(&sum_shifted(LANE_63, &[S_MOV_S11_S10]), 64, true, host32).unwrap();
+        assert_eq!(shifted.wave_active_calls, moved.wave_active_calls);
+        // One sum; split, the two host waves exchange their halves' sums.
+        assert_eq!(shifted.wave_active_calls.len(), 1, "{:?}", shifted.wave_active_calls);
+        assert_eq!(shifted.exchanges, host32);
+        assert_ne!(shifted.dxil, moved.dxil);
+    }
+}
+
+/// A scalar operation on a value the simulation does not follow leaves a missing value with the
+/// reason of that value, refused only where it is used.
+#[test]
+fn a_scalar_shift_of_an_unfollowed_lane_read_is_refused_where_used() {
+    // v_readlane_b32 s10, v1, s12: a lane the simulation does not know.
+    let unknown = 0x0000_1901;
+    let err = lowered(&sum_shifted(unknown, &[S_LSHR_S11_S10_4]), 64, true, true).err();
+    assert!(
+        matches!(&err, Some(crate::ShaderError::Unsupported { what, .. })
+            if what.ends_with("a v_readlane at a lane it does not know")),
+        "{err:?}"
+    );
+    // The same shift into s13, which nothing reads: no refusal.
+    let unused = 0x900D_840A; // s_lshr_b32 s13, s10, 4
+    let mut words = sum_shifted(unknown, &[unused]);
+    let at = words.iter().position(|&w| w == 0x7E04_020B).unwrap();
+    words[at] = 0x7E04_0280; // v_mov_b32 v2, 0
+    lowered(&words, 64, true, true).expect("an unused shift");
+}
+
+/// Scalar arithmetic on values from before the section (`s_lshl_b32` then `s_sub_i32`, as the
+/// corpus has it) is lowered inside the section as it is outside it.
+#[test]
+fn scalar_arithmetic_inside_a_section_is_the_same_as_outside() {
+    let ops = [
+        0x8F0B_8400, // s_lshl_b32 s11, s0, 4
+        0x818B_0B01, // s_sub_i32 s11, s1, s11
+    ];
+    // s_mov_b32 s0, 7; s_mov_b32 s1, 100
+    let mut inside = vec![0xBE80_0387, 0xBE81_03FF, 100];
+    inside.extend(sum_shifted(LANE_63, &ops));
+    let mut outside = inside.clone();
+    let at = outside.iter().position(|&w| w == ops[0]).unwrap();
+    outside.drain(at..at + 2);
+    // After `s_and_saveexec_b64`, before `s_or_saveexec_b64`.
+    outside.splice(5..5, ops);
+    for host32 in [false, true] {
+        let a = lowered(&inside, 64, true, host32).expect("inside");
+        let b = lowered(&outside, 64, true, host32).expect("outside");
+        assert_eq!(a.dxil, b.dxil);
+    }
+}
+
+/// A raw buffer at `s4` (`s[8:11]`), lanes 0..39 of each console wave kept (`v_and_b32 v5, 63,
+/// v0; v_cmp_gt_u32 vcc, 40, v5; s_and_saveexec_b64 s[4:5], vcc; s_cbranch_execz` to the end),
+/// then `body`, then `s_endpgm`.
+fn under_lanes_below_40(body: &[u32]) -> Vec<u32> {
+    let mut w = vec![
+        0xBE88_0304, // s_mov_b32 s8, s4
+        0xBE89_0380, // s_mov_b32 s9, 0
+        0xBE8A_03C1, // s_mov_b32 s10, -1
+        0xBE8B_03FF, 0x3001_4FAC, // s_mov_b32 s11, 0x30014fac
+        0x360A_00BF, // v_and_b32 v5, 63, v0
+        0x7D88_0AA8, // v_cmp_gt_u32 vcc, 40, v5
+        0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz end
+    ];
+    w.extend(body);
+    w.push(S_ENDPGM);
+    w
+}
+
+/// `v_readfirstlane_b32 s12, v3; v_mov_b32 v2, 5; s_cmp_eq_u32 s12, 0; s_cbranch_scc1 +1;
+/// v_add_nc_u32 v2, s12, v2`.
+const BRANCH_ON_S12: [u32; 5] = [0x7E18_0503, 0x7E04_0285, 0xBF06_800C, 0xBF85_0001, 0x4A04_040C];
+/// `s_barrier; v_lshlrev_b32 v1, 2, v0; global_store_dword v1, v2, s[2:3]`.
+const BARRIER_THEN_STORE: [u32; 4] = [0xBF8A_0000, 0x3402_0082, 0xDC70_8000, 0x0002_0201];
+
+#[test]
+fn a_first_lane_read_of_a_buffer_load_at_one_address_is_the_same_in_both_halves() {
+    // `buffer_load_dword v3, off, s[8:11], 0 offset:1024`: no lane's own address. Its first lane
+    // read in code lanes 40 and up skip needs no exchange, in a group of two console waves.
+    let load = [0xE030_0400, 0x8002_0300, 0xBF8C_3F70];
+    let mut body = load.to_vec();
+    body.extend(BRANCH_ON_S12);
+    body.extend(BARRIER_THEN_STORE);
+    let ok = lowered_with(&under_lanes_below_40(&body), 128, false, true, true);
+    assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
+    // The same load at the lane's own offset (`offen`, v0) reads a dword per lane: refused.
+    let mut per_lane = vec![0xE030_1400, 0x8002_0300, 0xBF8C_3F70];
+    per_lane.extend(BRANCH_ON_S12);
+    per_lane.extend(BARRIER_THEN_STORE);
+    let why = lowered_with(&under_lanes_below_40(&per_lane), 128, false, true, true).err().map(|e| e.to_string());
+    assert!(why.as_deref().is_some_and(|w| w.contains("first lane read")), "{why:?}");
+    // A store between the load and the barrier could land between the halves' loads: refused.
+    let mut early = load.to_vec();
+    early.extend([0x3402_0082, 0xDC70_8000, 0x0002_0201]); // the store, then the barrier
+    early.extend(BRANCH_ON_S12);
+    early.push(0xBF8A_0000);
+    let why = lowered_with(&under_lanes_below_40(&early), 128, false, true, true).err().map(|e| e.to_string());
+    assert!(why.as_deref().is_some_and(|w| w.contains("first lane read")), "{why:?}");
+}
+
+#[test]
+fn v_cvt_f32_f64_lowers_on_the_bits_of_a_register_pair() {
+    // `v_cvt_f32_f64 v2, v[2:3]` and `v_cvt_f32_f64 v2, s[4:5]`, then the result is stored.
+    for cvt in [0x7E04_1F02, 0x7E04_1E04] {
+        let w = [cvt, 0x3402_0082, 0xDC70_8000, 0x0002_0201, S_ENDPGM];
+        let l = lowered(&w, 64, false, true);
+        assert!(l.is_ok(), "{cvt:#x}: {:?}", l.err().map(|e| e.to_string()));
+    }
+    // `v_cvt_f32_f64_e64 v2, v[2:3] clamp`; `v_cvt_f32_f64 v2, 1.0` (an f64 inline constant).
+    for w in [&[0xD58F_8002, 0x0201_0102][..], &[0x7E04_1EF2][..]] {
+        let mut w = w.to_vec();
+        w.extend([0x3402_0082, 0xDC70_8000, 0x0002_0201, S_ENDPGM]);
+        let why = lowered(&w, 64, false, true).err().map(|e| e.to_string());
+        assert!(why.as_deref().is_some_and(|w| w.contains("v_cvt_f32_f64 with") || w.contains("v_cvt_f32_f64 of")), "{why:?}");
+    }
+}
+
+#[test]
+fn v_add_f64_lowers_on_the_bits_of_register_pairs() {
+    // `v_add_f64 v[2:3], v[2:3], v[4:5]` and `v_add_f64 v[2:3], s[6:7], v[4:5]`, then stored.
+    for add in [[0xD564_0002, 0x0202_0902], [0xD564_0002, 0x0202_0806]] {
+        let mut w = add.to_vec();
+        w.extend([0x3402_0082, 0xDC74_8000, 0x0002_0201, S_ENDPGM]);
+        let l = lowered(&w, 64, false, true);
+        assert!(l.is_ok(), "{add:x?}: {:?}", l.err().map(|e| e.to_string()));
+    }
+    // `v_add_f64 v[2:3], 1.0, v[4:5]` (an f64 inline constant); the same with `clamp`.
+    for add in [[0xD564_0002, 0x0202_08F2], [0xD564_8002, 0x0202_0902]] {
+        let mut w = add.to_vec();
+        w.extend([0x3402_0082, 0xDC74_8000, 0x0002_0201, S_ENDPGM]);
+        let why = lowered(&w, 64, false, true).err().map(|e| e.to_string());
+        assert!(why.as_deref().is_some_and(|w| w.contains("v_add_f64 with") || w.contains("v_add_f64 of")), "{why:?}");
+    }
 }

@@ -66,8 +66,17 @@ pub enum Format {
     Bgr5a1Unorm,
     /// Metal's `ABGR4Unorm`.
     Abgr4Unorm,
+    /// The stencil plane of a `D32FloatS8` texture, for copies to and from buffers only
+    /// ([`ResourceBackend::stencil_plane`]): one byte a texel.
+    S8Plane,
     /// BC6H of signed half floats (DXGI `BC6H_SF16`).
     Bc6hSigned,
+    Rgba16Uint,
+    Rgba8Snorm,
+    Rg16Snorm,
+    R16Snorm,
+    R8Snorm,
+    Rgb10a2Uint,
 }
 
 impl Format {
@@ -77,13 +86,13 @@ impl Format {
         match self {
             Rgba8Unorm | Rgba8UnormSrgb | Bgra8Unorm | Bgra8UnormSrgb | R32Float | D32Float => (1, 4),
             Rgb10a2Unorm | Rg11b10Float | Rgba8Uint | Rg16Float | Rg16Unorm | R32Uint | Rgb9e5Float => (1, 4),
-            Rg16Uint => (1, 4),
+            Rg16Uint | Rgba8Snorm | Rg16Snorm | Rgb10a2Uint => (1, 4),
             D32FloatS8 => (1, 8),
-            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint => (1, 8),
+            Rgba16Float | Rg32Float | Rgba16Unorm | Rgba16Snorm | Rg32Uint | Rgba16Uint => (1, 8),
             Bc1 | Bc1Srgb | Bc4 => (4, 8),
             Bc2 | Bc3 | Bc3Srgb | Bc5 | Bc6h | Bc6hSigned | Bc7 | Bc7Srgb => (4, 16),
-            R8Unorm | A8Unorm | R8Uint => (1, 1),
-            R16Unorm | R16Float | R16Uint | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
+            R8Unorm | A8Unorm | R8Uint | R8Snorm | S8Plane => (1, 1),
+            R16Unorm | R16Float | R16Uint | R16Snorm | D16Unorm | Rg8Unorm | Rg8Uint | Rg8Snorm | Bgr5a1Unorm | Abgr4Unorm => (1, 2),
             Rgba32Float | Rgba32Uint => (1, 16),
         }
     }
@@ -91,7 +100,19 @@ impl Format {
     /// An integer format: its render targets cannot blend.
     pub fn is_integer(self) -> bool {
         use Format::*;
-        matches!(self, Rgba8Uint | R32Uint | R8Uint | Rgba32Uint | Rg32Uint | Rg16Uint | Rg8Uint | R16Uint)
+        matches!(
+            self,
+            Rgba8Uint
+                | R32Uint
+                | R8Uint
+                | Rgba32Uint
+                | Rg32Uint
+                | Rg16Uint
+                | Rg8Uint
+                | R16Uint
+                | Rgba16Uint
+                | Rgb10a2Uint
+        )
     }
 
     /// A depth or depth-stencil format.
@@ -114,7 +135,7 @@ pub enum TexDim {
     D3,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureDesc {
     pub dim: TexDim,
     pub format: Format,
@@ -145,7 +166,7 @@ impl TextureDesc {
 }
 
 /// A view of part of a texture, possibly in another (size-compatible) format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ViewDesc {
     pub format: Format,
     /// First mip, count.
@@ -183,6 +204,11 @@ pub struct SamplerDesc {
     pub address: [Address; 3],
     pub border_color: BorderColor,
     pub max_anisotropy: usize,
+    /// A comparison sampler's test (`SampleCmp`); `None` for a plain sampler.
+    pub compare: Option<Compare>,
+    /// The mip levels sampling is clamped to (`MinLOD`, `MaxLOD`).
+    pub lod_min: f32,
+    pub lod_max: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,8 +229,8 @@ pub enum Compare {
 /// alive and resident by the heap until it is dropped (`MTLResidencySet`, or `useResource` per
 /// encoder where residency sets are unavailable).
 pub trait ResourceBackend: ComputeBackend {
-    type Texture;
-    type Sampler;
+    type Texture: Send + Sync;
+    type Sampler: Send + Sync;
 
     fn create_heap(&self, kind: HeapKind, count: usize) -> Result<Self::Heap, String>;
     /// The GPU address of entry `index`: what a root descriptor table holds.
@@ -218,14 +244,51 @@ pub trait ResourceBackend: ComputeBackend {
         title: *const u8,
         size: u32,
     );
+    /// A buffer SRV or UAV that also carries a typed `texture_buffer` view (`format`) when the
+    /// backend supports one, so both raw/structured accesses (`gpuVA`) and typed `bufferLoad` /
+    /// `bufferStore` (`textureViewID`) work through the same heap entry.
+    #[allow(clippy::too_many_arguments)]
+    fn write_typed_buffer(
+        &self,
+        heap: &Self::Heap,
+        index: usize,
+        buffer: &Self::Buffer,
+        title: *const u8,
+        size: u32,
+        format: Format,
+        writable: bool,
+    ) {
+        let _ = (format, writable);
+        self.write_buffer(heap, index, buffer, title, size);
+    }
     /// A texture SRV or UAV.
     fn write_texture(&self, heap: &Self::Heap, index: usize, tex: &Self::Texture, min_lod: f32);
     fn write_sampler(&self, heap: &Self::Heap, index: usize, s: &Self::Sampler, lod_bias: f32);
     /// Entry `index` names nothing any more: it reads as one never written, and what it kept
     /// alive and resident is let go.
     fn clear_entry(&self, heap: &Self::Heap, index: usize);
+    /// Entry `to` becomes what entry `from` of the same heap is: the same bits, and it keeps
+    /// alive and resident what `from` names (`VICTORY_PERSISTENT_HEAP`: an entry translated once
+    /// is copied to the other entries the title copied its record to). `false`: the backend
+    /// cannot, and nothing changed.
+    fn copy_entry(&self, heap: &Self::Heap, from: usize, to: usize) -> bool {
+        let _ = (heap, from, to);
+        false
+    }
+    /// [`Self::copy_entry`] between two heaps of the same kind (`VICTORY_DESC_ONCE`: a heap of
+    /// translations kept by record, copied into the entries the title copies records to).
+    /// `false`: the backend cannot, and nothing changed.
+    fn copy_entry_across(&self, from_heap: &Self::Heap, from: usize, to_heap: &Self::Heap, to: usize) -> bool {
+        let _ = (from_heap, from, to_heap, to);
+        false
+    }
 
     fn create_texture(&self, desc: &TextureDesc) -> Result<Self::Texture, String>;
+    /// The stencil plane of a depth and stencil texture, as a texture that copies to and from
+    /// buffers move the stencil bytes of (`Format::S8Plane`); `None` if it has none.
+    fn stencil_plane(&self, _tex: &Self::Texture) -> Option<Self::Texture> {
+        None
+    }
     fn create_texture_view(
         &self,
         tex: &Self::Texture,
@@ -460,6 +523,9 @@ pub struct Raster {
     pub depth_clip: bool,
     /// Constant bias in depth units, slope scale, clamp; 0 0 0 is none.
     pub depth_bias: (f32, f32, f32),
+    /// The title asked for conservative rasterization (`D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON`):
+    /// every pixel the primitive touches is covered, not only those whose centre it covers.
+    pub conservative: bool,
 }
 
 impl Default for Raster {
@@ -469,6 +535,7 @@ impl Default for Raster {
             wireframe: false,
             depth_clip: true,
             depth_bias: (0.0, 0.0, 0.0),
+            conservative: false,
         }
     }
 }
@@ -519,7 +586,7 @@ pub struct DepthTarget<'a, B: GraphicsBackend + ?Sized> {
     pub clear_stencil: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawCall {
     Arrays {
         vertex_count: u32,
@@ -580,6 +647,28 @@ pub struct Draw<'a, B: GraphicsBackend + ?Sized> {
     /// `ExecuteIndirect` with a count buffer: the count's title address and this record's index.
     /// The record runs only if the index is below the count, which the GPU reads when it runs.
     pub count: Option<(&'a B::Buffer, *const u8, u32)>,
+    /// `indirect` is the title's record of a rectangle list (topology 17), drawn as instances of a
+    /// four-vertex strip, one a rectangle; see [`RectList`].
+    pub rects: Option<RectList>,
+}
+
+/// How an indirect rectangle-list draw is rewritten on the GPU before its pass. The title's record
+/// counts vertices of three-corner rectangles; the host draws `(4, vertex_count / 3, 0,
+/// start_vertex / 3)` (`DrawCall::Arrays`), as a direct rectangle-list draw does, or nothing when
+/// the record's instance count is 0 (or its index is not below the count). Title instancing is
+/// not drawn: one instance a rectangle. An indexed record (`DrawCall::Indexed`) has its vertices
+/// gathered through the index buffer into a buffer of the host's, in index order, which then
+/// stands in for each bound vertex stream, and draws `(4, index_count / 3, 0, 0)`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RectList {
+    /// Indexed: the most indices gathered (the index buffer view's, at most a host cap); the
+    /// record's further indices are not drawn.
+    pub max_indices: u32,
+    /// Indexed: the bound index buffer view's length in indices (later ones read as 0, as D3D12
+    /// reads indices past the view).
+    pub view_indices: u32,
+    /// Indexed: each input slot's vertex stride in bytes (0: the stream is left as bound).
+    pub strides: [u16; 32],
 }
 
 pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
@@ -589,7 +678,7 @@ pub struct RenderPass<'a, B: GraphicsBackend + ?Sized> {
 }
 
 /// Signed view-relative bounds, with exclusive right and bottom edges.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct ClearRect {
     pub left: i32,
@@ -654,6 +743,80 @@ pub enum Pass<'a, B: GraphicsBackend + ?Sized> {
         color: [f32; 4],
         rects: &'a [ClearRect],
     },
+    /// `ClearUnorderedAccessView*` written by a kernel: no render target usage needed, any
+    /// format a shader can write, integer values exact.
+    ClearUnordered(UnorderedClear<'a, B>),
+    /// The host's estimate of the indirect light, right after the title program of `role` wrote
+    /// `image` (victory-gpu `native::ambient`).
+    Ambient(AmbientPass<'a, B>),
+}
+
+/// Which of the title's programs an [`AmbientPass`] follows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AmbientRole {
+    /// The screen probes' resolve of the diffuse indirect light (`image`: R9G9B9E5 held as
+    /// R32_UINT; `depth`: the scene's depth).
+    Resolve,
+    /// The light visible surfaces send out, kept for the title's screen traces (`image`: a float
+    /// colour texture).
+    Radiance,
+    /// The lamps' light the air scatters (`image`: a float colour 3D texture).
+    Air,
+    /// The title's own ambient light, an image-based paraboloid map (`image`: a float colour 2D
+    /// texture); the estimate takes its hue from it.
+    Cube,
+}
+
+/// The switches of an [`AmbientPass`].
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AmbientSettings {
+    /// Share of the estimate (0: none).
+    pub level: f32,
+    /// A constant light instead of the estimate (0: the estimate).
+    pub constant: f32,
+    /// Strength and radius in metres of the shade in creases.
+    pub shade: [f32; 2],
+    /// The most the air scatters, as a multiple of the light around (0: as the title has it).
+    pub air: f32,
+    /// Whether the estimate takes its hue from the title's ambient map ([`AmbientRole::Cube`])
+    /// when there is one, keeping its own luminance (false: the frame's colour, as the forks).
+    pub cube_hue: bool,
+}
+
+/// See [`Pass::Ambient`].
+pub struct AmbientPass<'a, B: ResourceBackend + ?Sized> {
+    pub role: AmbientRole,
+    pub image: &'a B::Texture,
+    /// The scene's depth, for [`AmbientRole::Resolve`].
+    pub depth: Option<&'a B::Texture>,
+    pub settings: AmbientSettings,
+}
+
+/// What an unordered-access clear writes into each texel: the view's format decides the kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClearValue {
+    Float([f32; 4]),
+    Uint([u32; 4]),
+    Sint([i32; 4]),
+}
+
+/// The target of [`Pass::ClearUnordered`].
+pub enum UnorderedClear<'a, B: ResourceBackend + ?Sized> {
+    /// Every texel of level 0 of `texture` (a view of one mip and the cleared slices), or only
+    /// those inside `rects` (view-relative, exclusive right and bottom) when there are any.
+    Texture {
+        texture: &'a B::Texture,
+        value: ClearValue,
+        rects: &'a [ClearRect],
+    },
+    /// `len` bytes at `dst` (a multiple of 4) set to the first `words` dwords of `pattern`
+    /// repeated.
+    Buffer {
+        dst: (&'a B::Buffer, *const u8),
+        len: usize,
+        pattern: [u32; 4],
+        words: usize,
+    },
 }
 
 /// Like `Submission`, with render passes among the dispatches, run in order.
@@ -664,7 +827,7 @@ pub struct PassSubmission<'a, B: GraphicsBackend + ?Sized> {
 }
 
 pub trait GraphicsBackend: ResourceBackend {
-    type RenderPipeline;
+    type RenderPipeline: Send + Sync;
 
     /// Converted VS (+ PS) DXIL to a render pipeline: input layout, target formats, depth state, culling.
     fn create_render_pipeline(
@@ -685,12 +848,52 @@ pub trait GraphicsBackend: ResourceBackend {
         queue: &Self::Queue,
         work: &PassSubmission<'_, Self>,
     ) -> Result<(), String>;
+    /// As `submit_passes`, with the passes encoded by up to `threads` threads into command
+    /// buffers of their own, committed in order (`VICTORY_PARALLEL_LISTS`). The default encodes
+    /// them on the calling thread.
+    fn submit_passes_split(
+        &self,
+        queue: &Self::Queue,
+        work: &PassSubmission<'_, Self>,
+        _threads: usize,
+    ) -> Result<(), String> {
+        self.submit_passes(queue, work)
+    }
+}
+
+/// What the host's loading indicator shows over a presented frame (`victory_gpu::loading`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoadingFrame {
+    /// The bar's fill, 0 to 1; `None` draws a moving segment (no estimate).
+    pub progress: Option<f32>,
+    /// Seconds since the indicator first showed: moves the indeterminate segment.
+    pub seconds: f32,
+    /// Game-file reads finished so far (0: none yet, not shown).
+    pub files: u64,
+    /// Shaders the prewarm pool has translated, and those the title has registered (0: not shown).
+    pub shaders: (u64, u64),
+}
+
+/// The host's statistics overlay (`victory_gpu::stats`): lines of text drawn top left over the
+/// presented frames, on a dark backing. A new `version` means new text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HudText {
+    pub version: u64,
+    pub lines: Vec<String>,
 }
 
 /// Showing a texture of the title in a window.
 pub trait PresentBackend: GraphicsBackend {
     /// Where frames go: a layer of the app's window.
     type Surface;
+
+    /// The loading indicator drawn over the frames presented to `surface` from now on, on the
+    /// drawable only (never into a title texture); `None` draws none. The default draws none.
+    fn set_loading(&self, _surface: &Self::Surface, _frame: Option<LoadingFrame>) {}
+
+    /// The statistics overlay drawn over the frames presented to `surface` from now on, on the
+    /// drawable only; `None` draws none. The default draws none.
+    fn set_hud(&self, _surface: &Self::Surface, _hud: Option<std::sync::Arc<HudText>>) {}
 
     /// A surface over the app's drawable layer (`CAMetalLayer` on Metal), passed by address; the
     /// layer must stay alive while the surface does.

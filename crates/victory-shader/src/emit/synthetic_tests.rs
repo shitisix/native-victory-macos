@@ -149,6 +149,7 @@ fn lowered(native: &NativeProgram) -> Result<lower::Lowered, crate::ShaderError>
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })
 }

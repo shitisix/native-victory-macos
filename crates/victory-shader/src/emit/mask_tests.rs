@@ -36,6 +36,17 @@ const EPILOGUE: &[u32] = &[
 /// Lowers PRELUDE, `body` and EPILOGUE as a wave64 compute program of
 /// `lanes` threads.
 fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate::ShaderError> {
+    lowered_with(body, lanes, wave32_host, false)
+}
+
+/// [`lowered`], with `s_*_saveexec` destinations taken for copies of EXEC
+/// (`ir::Program::saveexec_copies`) or not.
+fn lowered_with(
+    body: &[u32],
+    lanes: u32,
+    wave32_host: bool,
+    saveexec_copies: bool,
+) -> Result<Lowered, crate::ShaderError> {
     let words: Vec<u32> = [PRELUDE, body, EPILOGUE].concat();
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -49,7 +60,8 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let p = ir::build(&native.code, true, 256).unwrap();
+    let mut p = ir::build(&native.code, true, 256).unwrap();
+    p.saveexec_copies = saveexec_copies;
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
     let io = io::raise(&p, &native).unwrap();
@@ -70,6 +82,7 @@ fn lowered(body: &[u32], lanes: u32, wave32_host: bool) -> Result<Lowered, crate
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })
 }
@@ -464,5 +477,292 @@ fn a_wave64_mask_joined_with_data_at_a_uniform_loop_is_its_number() {
         if let Err(e) = lowered(LOOP, 64, wave32_host) {
             panic!("wave32_host {wave32_host}: {e}");
         }
+    }
+}
+
+#[test]
+fn wqm_bitset_bfm_brev_quadmask_and_saveexec_masks_lower_as_data() {
+    const WQM_MASK_DATA: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE82_0A6A, // s_wqm_b64 s[2:3], vcc
+        0x8504_8987, // s_cselect_b32 s4, 7, 9
+        0x7E02_0202, // v_mov_b32_e32 v1, s2
+        0x7E04_0204, // v_mov_b32_e32 v2, s4
+    ];
+    const WQM_PLAIN_DATA: &[u32] = &[
+        0xBE82_03FF,
+        0x0100_0004, // s_mov_b32 s2, 0x01000004
+        0xBE83_0380, // s_mov_b32 s3, 0
+        0xBE84_0A02, // s_wqm_b64 s[4:5], s[2:3]
+        0x7E02_0204, // v_mov_b32_e32 v1, s4
+    ];
+    const BITSET_EXEC: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0xBEFE_046A, // s_mov_b64 exec, vcc
+        0xBEFE_1EA8, // s_bitset1_b64 exec, 40
+        0xBEFE_1C81, // s_bitset0_b64 exec, 1
+        0x7E02_0283, // v_mov_b32_e32 v1, 3
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ];
+    const BFM_EXEC: &[u32] = &[
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x92FE_8488, // s_bfm_b64 exec, 8, 4
+        0x7E02_0283, // v_mov_b32_e32 v1, 3
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ];
+    const BREV_EXEC: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0xBEFE_0C6A, // s_brev_b64 exec, vcc
+        0x7E02_0283, // v_mov_b32_e32 v1, 3
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ];
+    const QUADMASK_EXEC: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0xBEFE_2D6A, // s_quadmask_b64 exec, vcc
+        0x7E02_0283, // v_mov_b32_e32 v1, 3
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ];
+    const SAVE_AND_WREXEC_DATA: &[u32] = &[
+        0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+        0xBE84_386A, // s_orn1_saveexec_b64 s[4:5], vcc
+        0xBE86_396A, // s_andn1_wrexec_b64 s[6:7], vcc
+        0xBE88_3A6A, // s_andn2_wrexec_b64 s[8:9], vcc
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0x7E02_0204, // v_mov_b32_e32 v1, s4
+        0x7E04_0206, // v_mov_b32_e32 v2, s6
+        0x7E0A_0208, // v_mov_b32_e32 v5, s8
+    ];
+
+    for (name, body) in [
+        ("wqm_mask_data", WQM_MASK_DATA),
+        ("wqm_plain_data", WQM_PLAIN_DATA),
+        ("bitset_exec", BITSET_EXEC),
+        ("bfm_exec", BFM_EXEC),
+        ("brev_exec", BREV_EXEC),
+        ("quadmask_exec", QUADMASK_EXEC),
+        ("save_and_wrexec_data", SAVE_AND_WREXEC_DATA),
+    ] {
+        for (lanes, host32) in [(64, false), (64, true), (32, true)] {
+            if let Err(e) = lowered(body, lanes, host32) {
+                panic!("{name} ({lanes} lanes, wave32 host {host32}): {e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn host_lane_masks_allow_wqm_scc_and_ff1_exec_shifts_while_rejecting_lane_order_bits() {
+    let pixel = |body: &[u32]| -> Result<Lowered, crate::ShaderError> {
+        let mut words = vec![
+            0x7E02_0280, // v_mov_b32_e32 v1, 0
+            0xD765_0002,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
+        ];
+        words.extend_from_slice(body);
+        words.extend([
+            0xF800_180F,
+            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![super::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            }],
+            prims: vec![],
+            mesh_stride: 0,
+            atomic_locks: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            wave32_host: true,
+            zero_copy_memory: false,
+            rect_list: false,
+            copy_params: [0; 32],
+            meet_past_barriers: false, wave64_as_wave32: false,
+            view_marks: false,
+        })
+    };
+
+    // SCC of `s_wqm_b64` in a pixel shader (`s_wqm(x) != 0` iff `x != 0`).
+    pixel(&[
+        0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+        0xBE84_0A6A, // s_wqm_b64 s[4:5], vcc
+        0x8506_F280, // s_cselect_b32 s6, 0, 1.0
+        0x7E02_0206, // v_mov_b32_e32 v1, s6
+    ])
+    .expect("pixel s_wqm_b64 SCC should lower");
+
+    // `1 << s_ff1(vcc)` and `s_bitset0(exec, s_ff1(vcc))` written directly to EXEC in a pixel shader.
+    pixel(&[
+        0xBE82_047E, // s_mov_b64 s[2:3], exec
+        0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+        0xBE84_146A, // s_ff1_i32_b64 s4, vcc
+        0x8FFE_0481, // s_lshl_b64 exec, 1, s4
+        0x7E02_02F2, // v_mov_b32_e32 v1, 1.0
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+        0xBEFE_1C04, // s_bitset0_b64 exec, s4
+        0x7E02_02F4, // v_mov_b32_e32 v1, 2.0
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ])
+    .expect("pixel host-lane-index shift and bitset0 on EXEC should lower");
+
+    // `s_orn1_saveexec_b64` and `s_andn1_wrexec_b64` read by `s_bcnt1_i32_b64` in a pixel shader.
+    pixel(&[
+        0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+        0xBE84_386A, // s_orn1_saveexec_b64 s[4:5], vcc
+        0xBE86_396A, // s_andn1_wrexec_b64 s[6:7], vcc
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0xBE88_1006, // s_bcnt1_i32_b64 s8, s[6:7]
+        0x7E02_0208, // v_mov_b32_e32 v1, s8
+    ])
+    .expect("pixel saveexec/wrexec masks should lower");
+
+    // Counting bits of `s_wqm_b64` in a pixel shader stays refused (depends on console quad layout).
+    let err = pixel(&[
+        0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+        0xBE84_0A6A, // s_wqm_b64 s[4:5], vcc
+        0xBE86_1004, // s_bcnt1_i32_b64 s6, s[4:5]
+        0x7E02_0206, // v_mov_b32_e32 v1, s6
+    ])
+    .err();
+    assert!(
+        matches!(err, Some(crate::ShaderError::Unsupported { what, .. }) if what.contains("shifted on the host's lanes")),
+        "{err:?}"
+    );
+}
+
+/// A structurized loop keeps the lanes still looping in an SGPR beside EXEC: a copy of EXEC
+/// before the loop, `s_andn2_b64 s, s, exec` for the exit test at the head (its SCC: does any
+/// lane loop on?), and `s_andn2_wrexec_b64 s, s` at the back edge, which writes the same result
+/// to both. At the head that SGPR is EXEC itself, so a ballot there gives it. Where the arrivals
+/// at the head were unprovable (an outer loop with lanes that broke out), it was refused as "a
+/// lane mask holding lanes elsewhere read as data: a program input": a world lighting compute
+/// program of #258.
+#[test]
+fn a_loop_register_that_is_exec_on_every_edge_is_exec_at_the_head() {
+    // Two nested loops of that shape, each with an SGPR for the lanes still looping and one for
+    // the lanes that broke out.
+    const NESTED: &[u32] = &[
+        0x7DA8_00A8, // v_cmpx_gt_u32 40, v0 (lanes 40 and up leave first)
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec (the outer loop's lanes still looping)
+        0xBE8E_0480, // s_mov_b64 s[14:15], 0 (the outer loop's lanes that broke out)
+        0x7E08_0300, // v_mov_b32 v4, v0
+        0x7DA4_0880, // O: v_cmpx_eq_u32 0, v4
+        0x8A8A_7E0A, // s_andn2_b64 s[10:11], s[10:11], exec
+        0xBF84_001E, // s_cbranch_scc0 OEND
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0xBE84_047E, // s_mov_b64 s[4:5], exec (the inner loop's lanes still looping)
+        0xBE86_047E, // s_mov_b64 s[6:7], exec (EXEC to restore)
+        0xBE88_0480, // s_mov_b64 s[8:9], 0 (the inner loop's lanes that broke out)
+        0x7E06_0304, // v_mov_b32 v3, v4
+        0x7DA4_0680, // L: v_cmpx_eq_u32 0, v3 (the lanes whose count ran out leave)
+        0x8A84_7E04, // s_andn2_b64 s[4:5], s[4:5], exec (SCC: does any lane loop on?)
+        0xBF84_000A, // s_cbranch_scc0 END
+        0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0x4A06_06C1, // v_add_nc_u32 v3, -1, v3
+        0xD4C2_000C, // v_cmp_eq_u32 s[12:13], 5, v3
+        0x0202_0685,
+        0xBE8C_080C, // s_not_b64 s[12:13], s[12:13] (the lanes not at 5 break out)
+        0x87FE_7E0C, // s_and_b64 exec, s[12:13], exec
+        0x8888_7E08, // s_or_b64 s[8:9], s[8:9], exec
+        0xBE84_3A04, // s_andn2_wrexec_b64 s[4:5], s[4:5]
+        0xBF85_FFF3, // s_cbranch_scc1 L
+        0xBEFE_0406, // END: s_mov_b64 exec, s[6:7]
+        0x87FE_7E08, // s_and_b64 exec, s[8:9], exec
+        0x4A04_0487, // v_add_nc_u32 v2, 7, v2 (in the lanes that broke out)
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0x4A08_08C1, // v_add_nc_u32 v4, -1, v4
+        0xD4C2_0010, // v_cmp_eq_u32 s[16:17], 9, v4
+        0x0202_0889,
+        0xBE90_0810, // s_not_b64 s[16:17], s[16:17]
+        0x87FE_7E10, // s_and_b64 exec, s[16:17], exec
+        0x888E_7E0E, // s_or_b64 s[14:15], s[14:15], exec
+        0xBE8A_3A0A, // s_andn2_wrexec_b64 s[10:11], s[10:11]
+        0xBF85_FFDF, // s_cbranch_scc1 O
+        0xBEFE_04C1, // OEND: s_mov_b64 exec, -1
+    ];
+    // The inner loop's register is EXEC where its head joins it, a mask a ballot there gives.
+    let words: Vec<u32> = [PRELUDE, NESTED, EPILOGUE].concat();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, true, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let joins: Vec<_> = p.blocks.iter().flat_map(|b| &b.phis).filter(|ph| ph.reg == ir::Reg::S(4)).collect();
+    assert!(!joins.is_empty());
+    assert!(joins.iter().all(|ph| st.active.contains(&ph.value)), "s4 at its loop's head is not EXEC");
+    for host32 in [false, true] {
+        let r = lowered(NESTED, 64, host32);
+        assert!(r.is_ok(), "{host32}: {:?}", r.err());
+    }
+}
+
+/// A uniform loop whose body has a whole-wave section (`s_or_saveexec_b64 s[8:9], -1` ... `s_mov_b64
+/// exec, s[8:9]`), then reuses `s9` for data, and a uniform branch to the latch. EXEC on the back
+/// edge is a join of the section's restores of what `s_or_saveexec` saved, so EXEC at the head is
+/// the EXEC entering the loop. The saved register was not taken for a copy of EXEC, the head's join
+/// stayed open, and it was refused as "a lane-mask join of an untracked mask: a value the
+/// translation could not make (a lane mask)": four compute programs of every world frame.
+pub(crate) const SECTION_IN_A_LOOP: &[u32] = &[
+    0x7E04_0280, // v_mov_b32 v2, 0
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+    0xBE8E_0380, // s_mov_b32 s14, 0
+    0xBF06_810E, // loop: s_cmp_eq_u32 s14, 1
+    0xBF85_0005, // s_cbranch_scc1 latch
+    0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+    0x7E0C_0280, // v_mov_b32 v6, 0 (every lane)
+    0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+    0xBE89_0385, // s_mov_b32 s9, 5 (data)
+    0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+    0x800E_810E, // latch: s_add_u32 s14, s14, 1
+    0xBF0A_830E, // s_cmp_lt_u32 s14, 3
+    0xBF85_FFF6, // s_cbranch_scc1 loop
+    0xBEFE_0404, // s_mov_b64 exec, s[4:5]
+    0x7E02_0280, // v_mov_b32 v1, 0 (the epilogue stores it)
+];
+
+#[test]
+fn a_whole_wave_section_in_a_uniform_loop_leaves_exec_at_its_head() {
+    for (lanes, host32) in [(64, false), (64, true), (128, true)] {
+        let r = lowered_with(SECTION_IN_A_LOOP, lanes, host32, true);
+        assert!(r.is_ok(), "{lanes} {host32}: {:?}", r.err());
+        // Not on the first try (`emit_with` retries), so that nothing else changes.
+        let e = lowered(SECTION_IN_A_LOOP, lanes, host32).err().map(|e| e.to_string());
+        assert!(e.is_some_and(|e| e.contains("lane-mask join of an untracked mask")), "{lanes} {host32}");
     }
 }

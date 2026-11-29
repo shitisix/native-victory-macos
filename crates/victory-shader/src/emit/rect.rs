@@ -159,6 +159,54 @@ mod rule_tests {
     }
 }
 
+/// A stream pipeline's vertex shader (not guessed) translated for rectangle lists: its body runs
+/// for three corners (`lower::RectOut`), each corner reading attribute elements of its own, and
+/// it reads the rectangle's index; the same container without `rect_list` keeps its one element
+/// per attribute. (Drawn on Metal: `victory-gpu` `described_rect_tests`.)
+#[cfg(test)]
+mod stream_tests {
+    use super::super::graphics::{StreamElement, stream_vertex_container};
+    use super::super::{Options, translate_with};
+    use crate::dxbc::{Container, FourCC};
+
+    /// `exp pos0 v4, v5, 0, 1.0 done; exp param0 v6, v7, 0, 1.0` of POSITION in v4-v5 and
+    /// TEXCOORD0 in v6-v7.
+    const PASS: [u32; 7] = [0x7E10_0280, 0x7E12_02F2, 0xF800_08CF, 0x0908_0504, 0xF800_020F, 0x0908_0706, 0xBF81_0000];
+
+    fn container() -> Vec<u8> {
+        let code: Vec<u8> = PASS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let inputs = [
+            StreamElement { name: "POSITION", index: 0, channels: 2, reg: 4 },
+            StreamElement { name: "TEXCOORD", index: 0, channels: 2, reg: 6 },
+        ];
+        stream_vertex_container(&code, &inputs, &[StreamElement { name: "TEXCOORD", index: 0, channels: 4, reg: 0 }])
+    }
+
+    /// (name, index) of each element of the translation's input signature.
+    fn inputs(rect_list: bool) -> Vec<(String, u32)> {
+        let o = Options { wave32_host: true, zero_copy_memory: true, rect_list, ..Options::default() };
+        let host = translate_with(&container(), o).unwrap();
+        let c = Container::parse(&host.dxil).unwrap();
+        let mut names: Vec<(String, u32)> = super::super::signature(c.part(FourCC::ISG1).unwrap().data)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == 0)
+            .map(|e| (e.name, e.index))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_stream_vertex_shader_reads_each_attribute_for_three_corners_in_a_rectangle_list() {
+        let one = |n: &str| (n.to_owned(), 0);
+        assert_eq!(inputs(false), [one("POSITION"), one("TEXCOORD")]);
+        let corners = |n: &str| (0..3).map(|c| (n.to_owned(), c << 28)).collect::<Vec<_>>();
+        // And the rectangle's index, which the host steps per instance.
+        assert_eq!(inputs(true), [corners("POSITION"), vec![one(super::super::RECT_INDEX)], corners("TEXCOORD")].concat());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::super::bitcode::{Attr, Term};

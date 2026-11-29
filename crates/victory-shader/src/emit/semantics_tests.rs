@@ -299,6 +299,7 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })
     .map_err(e)?;
@@ -823,7 +824,7 @@ fn mods_in(x: u32, k: usize, m: M) -> u32 {
 
 /// Output modifiers of a float result: the multiplier, which turns -0
 /// into +0, then the clamp to [0, 1], which gives +0 for NaN (DX10 clamp)
-/// and for -0. Measured on RDNA2 by the Leonida project (gfx1031 and
+/// and for -0. Measured on RDNA2 by the ProjectLeonida project (gfx1031 and
 /// gfx1036 for the multiplier with IEEE off and denormals flushed; the
 /// clamp's -0 and NaN on gfx1036 for f16).
 fn mods_out(r: u32, m: M) -> u32 {
@@ -872,7 +873,7 @@ fn mul(a: u32, b: u32) -> u32 {
 
 /// DX9's multiply: a zero operand (a denormal read as one) gives +0 against
 /// anything, infinity and NaN included (RDNA2 ISA `V_MUL_LEGACY_F32`; the
-/// +0 and the denormal operands measured on RDNA2 by the Leonida project).
+/// +0 and the denormal operands measured on RDNA2 by the ProjectLeonida project).
 fn mul_legacy(a: u32, b: u32) -> u32 {
     let (a, b) = (ftz(a), ftz(b));
     if a & 0x7FFF_FFFF == 0 || b & 0x7FFF_FFFF == 0 {
@@ -896,7 +897,7 @@ fn mad_legacy(a: u32, b: u32, c: u32) -> u32 {
 }
 
 /// Minimum or maximum: one NaN operand gives the other, two give the
-/// first; -0 orders below +0 (measured on RDNA2, RX 6800, by the Leonida
+/// first; -0 orders below +0 (measured on RDNA2, RX 6800, by the ProjectLeonida
 /// project with the AnyPS5 hardware oracle).
 fn min_max(max: bool, a: u32, b: u32) -> u32 {
     let (a, b) = (ftz(a), ftz(b));
@@ -951,7 +952,7 @@ fn to_u32(x: u32) -> u32 {
 
 /// `v_cvt_flr_i32_f32` and `v_cvt_rpi_i32_f32`: floor of x (of x + 0.5
 /// taken exactly), saturating; a NaN saturates by its sign; a denormal reads
-/// as zero (measured on RDNA2, gfx1035 and gfx1036, by the Leonida project).
+/// as zero (measured on RDNA2, gfx1035 and gfx1036, by the ProjectLeonida project).
 fn to_i32_floor(x: u32, half: bool) -> u32 {
     let x = ftz(x);
     if nan(x) {
@@ -1330,6 +1331,66 @@ fn min_max_and_clamp_match_the_hardware() {
     assert_clean(check(&passing(min_max_probes())));
 }
 
+/// `v_cubeid_f32`, `v_cubesc_f32`, `v_cubetc_f32` and `v_cubema_f32` of
+/// (x, y, z) (RDNA2 ISA: the major axis is z when |z| >= |x| and |z| >= |y|,
+/// else y when |y| >= |x|, else x), with the coordinates' denormals read as
+/// zeros of their sign.
+fn cube(op: u16, x: u32, y: u32, z: u32) -> u32 {
+    let (x, y, z) = (ftz(x), ftz(y), ftz(z));
+    let (ax, ay, az) = (fl(x).abs(), fl(y).abs(), fl(z).abs());
+    let zmaj = az >= ax && az >= ay;
+    let ymaj = ay >= ax;
+    let neg = |v: u32| fl(v) < 0.0;
+    let minus = |v: u32| v ^ 0x8000_0000;
+    let pick = |zv: u32, yv: u32, xv: u32| {
+        if zmaj {
+            zv
+        } else if ymaj {
+            yv
+        } else {
+            xv
+        }
+    };
+    match op {
+        0x144 => {
+            let id = pick(
+                if neg(z) { 5 } else { 4 },
+                if neg(y) { 3 } else { 2 },
+                u32::from(neg(x)),
+            );
+            (id as f32).to_bits()
+        }
+        0x145 => pick(
+            if neg(z) { minus(x) } else { x },
+            x,
+            if neg(x) { z } else { minus(z) },
+        ),
+        0x146 => pick(minus(y), if neg(y) { minus(z) } else { z }, minus(y)),
+        _ => out(fl(pick(z, y, x)) * 2.0),
+    }
+}
+
+/// The cube-map face instructions over signed zeros, denormals, infinities
+/// and NaN in each coordinate.
+fn cube_probes() -> Vec<Probe> {
+    let xyz = triples(F32_EDGES, F32_EDGES, F32_THIRD);
+    (0x144u16..=0x147)
+        .map(|op| {
+            probe(
+                vop3(op, 5, [v(1), v(2), v(3)], NONE),
+                xyz.clone(),
+                F32,
+                move |i| vec![cube(op, i[0], i[1], i[2])],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cube_faces_match_the_hardware() {
+    assert_clean(check(&cube_probes()));
+}
+
 /// The 16 float predicates of `v_cmp_*_f32` (RDNA2 ISA: `o` ordered, `u`
 /// unordered, `n*` true when unordered).
 fn compare(op: u16, a: u32, b: u32) -> bool {
@@ -1442,7 +1503,7 @@ fn compares_of_denormals_agree_across_adapters() {
 }
 
 /// `v_cmp_class_f32`: the class of the raw operand, denormals never flushed
-/// (RDNA2 ISA; measured on RDNA2 in both denormal modes by the Leonida
+/// (RDNA2 ISA; measured on RDNA2 in both denormal modes by the ProjectLeonida
 /// project).
 fn class(x: u32) -> u32 {
     let (neg, mag) = (x >> 31 != 0, x & 0x7FFF_FFFF);
@@ -1565,7 +1626,7 @@ fn conversions_match_the_hardware() {
 }
 
 /// `v_fract_f32`: never 1.0, NaN for infinities, a NaN passes, a denormal
-/// reads as zero (measured on RDNA2 by the Leonida project).
+/// reads as zero (measured on RDNA2 by the ProjectLeonida project).
 fn fract(x: u32) -> u32 {
     let x = ftz(x);
     if nan(x) {
@@ -1585,7 +1646,7 @@ fn fract(x: u32) -> u32 {
 
 /// Sine or cosine of `x` turns, reduced first (`x - round_even(x)`, exact):
 /// infinities and NaN give NaN, half turns of sine and quarter turns of
-/// cosine exact zeros, a zero passes (measured on RDNA2 by the Leonida
+/// cosine exact zeros, a zero passes (measured on RDNA2 by the ProjectLeonida
 /// project).
 fn turns(x: u32, cosine: bool) -> u32 {
     let x = ftz(x);
@@ -1640,7 +1701,7 @@ fn rounding_matches_the_hardware() {
 /// The transcendental instructions' results: denormals in and out are
 /// zeros of their sign whatever the mode, rcp(±0) = ±inf, rsq(-0) = -inf,
 /// sqrt(-0) = -0, log(±0) = -inf, invalid operations NaN (measured on
-/// RDNA2, RX 6800, by the Leonida project). Ordinary results within the
+/// RDNA2, RX 6800, by the ProjectLeonida project). Ordinary results within the
 /// hardware's 1 ULP plus the host's own error.
 fn transcendental(op: u16, x: u32) -> u32 {
     let x = ftz(x);
@@ -2038,7 +2099,7 @@ fn half_pairs() -> Vec<[u32; 4]> {
 // An f16 op works on the low halves, NaN in → NaN out, denormals kept (the
 // console's mode keeps 16-bit denormals), the result rounded once to
 // nearest even into the low half; the high half kept (RDNA2 ISA, 16-bit
-// results; nearest even measured on RDNA2 by the Leonida project).
+// results; nearest even measured on RDNA2 by the ProjectLeonida project).
 
 fn f16_min_max(max: bool, a: u32, b: u32) -> u32 {
     let (a, b) = (a & 0xFFFF, b & 0xFFFF);
@@ -2242,7 +2303,7 @@ fn sixteen_bit_floats_match_the_hardware() {
 }
 
 /// `v_fma_mix*`: each source an f32 (a denormal read as zero, measured on
-/// RDNA2 by the Leonida project) or, with `op_sel_hi`, the f16 half
+/// RDNA2 by the ProjectLeonida project) or, with `op_sel_hi`, the f16 half
 /// `op_sel` names; `neg_hi` is the absolute value; fused (RDNA2 ISA).
 /// `mixlo`/`mixhi` round the f32 result to nearest even into one half.
 fn mix_source(x: u32, k: u32, opsel: u8, opsel_hi: u8, neg: [u8; 2]) -> f64 {
@@ -2920,7 +2981,7 @@ fn defect_multiply_adds_fused_only_where_the_host_fuses() {
 
 /// The VOP3 output multipliers flush the result and turn a zero into +0
 /// with IEEE mode off (measured on RDNA2, gfx1031 and gfx1036, by the
-/// Leonida project). Was a defect: the host's multiply kept -0.
+/// ProjectLeonida project). Was a defect: the host's multiply kept -0.
 #[test]
 fn output_multipliers_give_positive_zero() {
     let mut p = arithmetic_probes();
@@ -2982,7 +3043,7 @@ fn scalar_shift_adds_set_scc_from_the_overflow() {
 
 /// `v_cvt_flr_i32_f32`/`v_cvt_rpi_i32_f32` saturate a NaN by its sign and
 /// add the half exactly (measured on RDNA2, gfx1035/gfx1036, by the
-/// Leonida project). Was a defect: NaN gave 0 and x + 0.5 was rounded
+/// ProjectLeonida project). Was a defect: NaN gave 0 and x + 0.5 was rounded
 /// first (0x3effffff gave 1, the hardware 0). The title uses neither.
 #[test]
 fn floor_conversions_match_the_hardware() {

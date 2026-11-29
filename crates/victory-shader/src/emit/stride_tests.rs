@@ -141,6 +141,38 @@ const HALF_STORE_WAVE32: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// User data: s2 a table with a structured UAV of 16-byte elements. Lane `l`
+/// stores `l` as the half at byte `2 × (l & 1)` of element `l >> 1` (idxen
+/// and offen): two lanes of the wave write the two halves of one dword.
+const HALF_STORE_BY_INDEX_WAVE32: &[u32] = &[
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x2C02_0081, // v_lshrrev_b32 v1, 1, v0
+    0x3604_0081, // v_and_b32 v2, 1, v0
+    0x3404_0481, // v_lshlrev_b32 v2, 1, v2
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE068_3000,
+    0x8004_0001, // buffer_store_short v0, v[1:2], s[16:19], 0 idxen offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// As above with bytes: lane `l` stores `l` as byte `l & 3` of element
+/// `l >> 2`: four lanes write the four bytes of one dword.
+const BYTE_STORE_BY_INDEX_WAVE32: &[u32] = &[
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0x2C02_0082, // v_lshrrev_b32 v1, 2, v0
+    0x3604_0083, // v_and_b32 v2, 3, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE060_3000,
+    0x8004_0001, // buffer_store_byte v0, v[1:2], s[16:19], 0 idxen offen
+    0xBF81_0000, // s_endpgm
+];
+
 fn param(root: RootType, user_data: u8) -> RootParam {
     RootParam {
         root,
@@ -205,6 +237,7 @@ fn build(
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })
     .expect("lower");
@@ -527,6 +560,69 @@ fn half_buffer_stores_leave_the_other_half_alone() {
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
 
+/// Runs `words` (one wave of 32 lanes, a structured UAV of 16-byte elements
+/// of `dwords` dwords in user data 2) and gives the UAV's dwords, on each
+/// device there is.
+fn run_structured_store(words: &[u32], dwords: u32) -> Vec<(&'static str, Vec<u32>)> {
+    let mut uav = entry(ResourceType::Uav, 4, 2);
+    uav.stride = 16;
+    let shader = build(words, vec![param(RootType::Table, 2)], vec![uav], 32);
+    let views = [View::StructuredUav(dwords, 16)];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut got = Vec::new();
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &views,
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        got.push((label, out[0].clone()));
+    }
+    assert!(!got.is_empty(), "neither hardware nor WARP SM 6.6 device available");
+    got
+}
+
+/// `buffer_store_short` by index: two lanes write the two halves of one
+/// dword of an element, and the rest of the element stays 0.
+#[test]
+fn half_buffer_stores_by_index_share_a_dword() {
+    for (label, words) in run_structured_store(HALF_STORE_BY_INDEX_WAVE32, 64) {
+        let want: Vec<u32> = (0..64)
+            .map(|d| if d % 4 == 0 { let k = d / 4; (2 * k) | ((2 * k + 1) << 16) } else { 0 })
+            .collect();
+        assert_eq!(words, want, "{label}");
+    }
+}
+
+/// `buffer_store_byte` by index: four lanes write the four bytes of one
+/// dword of an element.
+#[test]
+fn byte_buffer_stores_by_index_share_a_dword() {
+    for (label, words) in run_structured_store(BYTE_STORE_BY_INDEX_WAVE32, 32) {
+        let want: Vec<u32> = (0..32)
+            .map(|d| if d % 4 == 0 { let k = d / 4; (0..4).map(|b| (4 * k + b) << (8 * b)).sum() } else { 0 })
+            .collect();
+        assert_eq!(words, want, "{label}");
+    }
+}
+
 #[test]
 fn a_sampler_chosen_by_a_uniform_branch_samples_as_chosen() {
     let shader = build(
@@ -712,7 +808,7 @@ fn run_tables(shader: &HostShader, views: &[View], strides: Vec<u32>) -> Vec<(&'
 /// 16-bit typed stores and loads (`_d16`) through views of integer formats
 /// pass the bits (the console's buffer format decides the conversion; d16
 /// only packs 16-bit results), and through float views convert as halves:
-/// Grand Theft Auto VI's face network keeps its halves in UINT views.
+/// the game's face network keeps its halves in UINT views.
 #[test]
 fn d16_typed_buffer_accesses_pass_bits_through_integer_views() {
     let shader = build(

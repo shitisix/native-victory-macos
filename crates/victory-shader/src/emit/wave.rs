@@ -10,7 +10,7 @@
 //! instruction sequence is matched. Any unmodelled step leaves the values
 //! it writes unknown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -50,6 +50,20 @@ impl Op {
             "v_or_b32" => Op::Or,
             "v_and_b32" => Op::And,
             "v_xor_b32" => Op::Xor,
+            _ => return None,
+        })
+    }
+
+    fn salu_of(name: &str) -> Option<Op> {
+        Some(match name {
+            "s_add_u32" | "s_add_i32" => Op::AddU,
+            "s_min_u32" => Op::MinU,
+            "s_max_u32" => Op::MaxU,
+            "s_min_i32" => Op::MinI,
+            "s_max_i32" => Op::MaxI,
+            "s_or_b32" => Op::Or,
+            "s_and_b32" => Op::And,
+            "s_xor_b32" => Op::Xor,
             _ => return None,
         })
     }
@@ -129,9 +143,16 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// Per-lane shapes `(v, lane)` for VGPR values whose lanes do not all agree (for example a
+    /// wave64 reduction whose second half combines into lane 63 only, read by `v_readlane_b32`).
+    pub lane_shapes: HashMap<(Value, u32), Shape>,
     /// The first step the simulation does not model, if any: why a value
     /// the section leaves may have no shape.
     pub why: Option<&'static str>,
+    /// Block indices of the scalar ALU operations the section lowers as ordinary scalar
+    /// arithmetic on their lowered operands (`Lower::inst`): the scalar ALU does not look at
+    /// EXEC. Their results are wave-level scalars to the simulation ([`Sym::Uni`]).
+    pub scalars: HashSet<usize>,
 }
 
 /// A refusal of a value a section leaves: the first step not modelled.
@@ -154,12 +175,26 @@ const VALU: &str = unfollowed!("a VALU operation it does not model");
 pub(crate) const NO_SHAPE: &str = unfollowed!("a value that is no reduction or prefix");
 
 /// Section lowering can replace register results, but cannot replay effects on
-/// lanes the host is not executing. Admit register operations conservatively.
+/// lanes the host is not executing. A VALU operation with a destination and a scalar
+/// ALU operation are register operations: the scalar ALU does not look at EXEC, so it
+/// computes inside the section what it computes outside. Refused here: every other
+/// instruction (memory, exports, LDS, barriers, messages), scalar operations with an
+/// effect beyond their destination (the mode register, the program counter, an indexed
+/// register write), and EXEC writes other than the moves and ANDs the simulation reads
+/// (a constant moved into EXEC; anything else ends what it follows).
 pub(super) fn register_only(inst: &Inst) -> bool {
     match &inst.fields {
         Fields::Valu(v) => v.dst.is_some(),
         Fields::Sop { .. } => {
-            matches!(inst.name(), "s_mov_b32" | "s_mov_b64" | "s_and_b32" | "s_and_b64")
+            let name = inst.name();
+            let effect = name.starts_with("s_setreg")
+                || name.starts_with("s_movreld")
+                || name.starts_with("s_subvector_loop")
+                || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64");
+            let exec = inst.write(Reg::S(EXEC)).is_some() || inst.write(Reg::S(EXEC + 1)).is_some();
+            let read = matches!(name, "s_mov_b32" | "s_mov_b64" | "s_and_b32" | "s_and_b64")
+                || Op::salu_of(name).is_some();
+            !effect && (!exec || read)
         }
         _ => false,
     }
@@ -172,8 +207,7 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
     let mut out = HashMap::new();
     let mut from = 0;
     while let Some((start, end, saved)) = next_section(insts, from) {
-        let (shapes, why) = simulate(&insts[start + 1..end], wave, saved);
-        out.insert(start, Section { end, shapes, why });
+        out.insert(start, simulate(&insts[start + 1..end], start + 1, end, wave, saved));
         from = end + 1;
     }
     out
@@ -363,11 +397,7 @@ std::thread_local! {
     pub(super) static SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn simulate(
-    insts: &[Inst],
-    wave: u32,
-    saved: Value,
-) -> (HashMap<Value, Shape>, Option<&'static str>) {
+fn simulate(insts: &[Inst], first: usize, end: usize, wave: u32, saved: Value) -> Section {
     #[cfg(test)]
     SIMULATIONS.set(SIMULATIONS.get() + 1);
     let mut why = None;
@@ -381,7 +411,10 @@ fn simulate(
     let mut uni: HashMap<Value, Sym> = HashMap::new();
     // Masks the section derives from the saved EXEC (`s_and` with it).
     let mut masked = vec![saved];
-    for inst in insts {
+    let mut scalars = HashSet::new();
+    // Results of `scalars`, opaque to the simulation.
+    let mut derived: HashSet<Value> = HashSet::new();
+    for (k, inst) in insts.iter().enumerate() {
         let name = inst.name();
         if inst.write(Reg::S(EXEC)).is_some() {
             // Constant lane sets (prefix sums); anything else ends what
@@ -391,7 +424,8 @@ fn simulate(
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return (shapes(vec, uni, wave), why.or(Some(EXEC_WRITE)));
+                let (shapes, lane_shapes) = shapes(vec, uni, wave);
+                return Section { end, shapes, lane_shapes, why: why.or(Some(EXEC_WRITE)), scalars };
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -406,7 +440,8 @@ fn simulate(
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return (shapes(vec, uni, wave), why.or(Some(EXEC_WRITE)));
+                let (shapes, lane_shapes) = shapes(vec, uni, wave);
+                return Section { end, shapes, lane_shapes, why: why.or(Some(EXEC_WRITE)), scalars };
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
@@ -425,8 +460,28 @@ fn simulate(
                 && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
             {
                 masked.push(w);
+            } else if let Some(op) = Op::salu_of(name) {
+                let sym_of = |o: &Operand| match *o {
+                    Operand::Scalar { code, .. } if code != NULL => {
+                        inst.read(Reg::S(code)).and_then(|x| uni.get(&x).copied())
+                    }
+                    Operand::Const(c) => crate::resource::inline(c).map(Sym::K),
+                    Operand::Literal(x) => Some(Sym::K(x)),
+                    _ => None,
+                };
+                let combined = match (src.first().and_then(sym_of), src.get(1).and_then(sym_of)) {
+                    (Some(a), Some(b)) => combine(op, a, b),
+                    _ => Sym::Unknown,
+                };
+                if combined != Sym::Unknown
+                    && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
+                {
+                    uni.insert(w, combined);
+                } else {
+                    scalar(inst, first + k, &mut scalars, &mut derived, &mut uni, &mut why);
+                }
             } else {
-                why.get_or_insert(SCALAR);
+                scalar(inst, first + k, &mut scalars, &mut derived, &mut uni, &mut why);
             }
             for &(_, w) in &inst.writes {
                 uni.entry(w).or_insert(Sym::Unknown);
@@ -462,6 +517,10 @@ fn simulate(
                 _ => one(Sym::Unknown),
             }
         };
+        if inst.reads.iter().any(|(_, r)| derived.contains(r)) {
+            // The simulation follows a scalar result only as one opaque wave-level value.
+            why.get_or_insert(SCALAR);
+        }
         let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
         if name == "v_readlane_b32" {
             let (Some(Operand::Scalar { code, .. }), Some(src), Some(lane)) =
@@ -605,41 +664,72 @@ fn simulate(
                     }
                 }
             }
-            ("v_sub_nc_u32", Some(a)) => {
+            ("v_writelane_b32", Some(a)) => {
+                writes = all;
+                let lane = match v.src.get(1) {
+                    Some(&Operand::Const(c)) => crate::resource::inline(c),
+                    Some(&Operand::Literal(x)) => Some(x),
+                    Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                        inst.read(Reg::S(code)).and_then(|v| match uni.get(&v) {
+                            Some(&Sym::K(k)) => Some(k),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                match lane.filter(|&l| l < wave) {
+                    Some(target) => (0..wave as usize)
+                        .map(|l| if l == target as usize { a[l] } else { old[l] })
+                        .collect(),
+                    None => {
+                        why.get_or_insert(VALU);
+                        vec![Sym::Unknown; wave as usize]
+                    }
+                }
+            }
+            ("v_sub_nc_u32" | "v_sub_co_u32" | "v_subrev_nc_u32" | "v_subrev_co_u32", Some(a)) => {
                 // A prefix sum less the lane's own term: the exclusive one.
                 let b = src(1).unwrap_or_default();
+                let rev = name.starts_with("v_subrev_");
                 (0..wave as usize)
-                    .map(|l| match (a[l], b.get(l).copied()) {
-                        (
-                            Sym::Red {
-                                op: None | Some(Op::AddU),
-                                src,
-                                mask,
-                                ident: 0,
-                                lanes,
-                            },
-                            Some(Sym::Red {
-                                op: None | Some(Op::AddU),
-                                src: s2,
-                                mask: m2,
-                                ident: 0,
-                                lanes: l2,
-                            }),
-                        ) if (src, mask) == (s2, m2) && lanes & l2 == l2 => {
-                            let rest = lanes & !l2;
-                            if rest == 0 {
-                                Sym::K(0)
-                            } else {
-                                Sym::Red {
-                                    op: Some(Op::AddU),
+                    .map(|l| {
+                        let (lhs, rhs) = if rev {
+                            (b.get(l).copied(), Some(a[l]))
+                        } else {
+                            (Some(a[l]), b.get(l).copied())
+                        };
+                        match (lhs, rhs) {
+                            (
+                                Some(Sym::Red {
+                                    op: None | Some(Op::AddU),
                                     src,
                                     mask,
                                     ident: 0,
-                                    lanes: rest,
+                                    lanes,
+                                }),
+                                Some(Sym::Red {
+                                    op: None | Some(Op::AddU),
+                                    src: s2,
+                                    mask: m2,
+                                    ident: 0,
+                                    lanes: l2,
+                                }),
+                            ) if (src, mask) == (s2, m2) && lanes & l2 == l2 => {
+                                let rest = lanes & !l2;
+                                if rest == 0 {
+                                    Sym::K(0)
+                                } else {
+                                    Sym::Red {
+                                        op: Some(Op::AddU),
+                                        src,
+                                        mask,
+                                        ident: 0,
+                                        lanes: rest,
+                                    }
                                 }
                             }
+                            _ => Sym::Unknown,
                         }
-                        _ => Sym::Unknown,
                     })
                     .collect()
             }
@@ -674,7 +764,32 @@ fn simulate(
             .collect();
         vec.insert(dst, merged);
     }
-    (shapes(vec, uni, wave), why)
+    let (shapes, lane_shapes) = shapes(vec, uni, wave);
+    Section { end, shapes, lane_shapes, why, scalars }
+}
+
+/// A scalar ALU operation the simulation does not model: lowered as ordinary scalar arithmetic
+/// on its lowered operands, its results one wave-level value each. One that reads EXEC is not:
+/// inside a section the console's EXEC is every lane, not the host's.
+fn scalar(
+    inst: &Inst,
+    at: usize,
+    scalars: &mut HashSet<usize>,
+    derived: &mut HashSet<Value>,
+    uni: &mut HashMap<Value, Sym>,
+    why: &mut Option<&'static str>,
+) {
+    let exec = [EXEC, EXEC + 1].into_iter().any(|r| inst.read(Reg::S(r)).is_some());
+    let indexed = inst.name().starts_with("s_movrel");
+    if exec || indexed || inst.write(Reg::S(EXEC)).is_some() || inst.write(Reg::S(EXEC + 1)).is_some() {
+        why.get_or_insert(SCALAR);
+        return;
+    }
+    scalars.insert(at);
+    for &(_, w) in &inst.writes {
+        derived.insert(w);
+        uni.insert(w, Sym::Uni(w));
+    }
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -698,18 +813,21 @@ fn constant(inst: &Inst) -> Option<u64> {
     }
 }
 
-/// The shape of each value, where every lane agrees on one.
+/// The shape of each value where every lane agrees on one, plus per-lane
+/// uniform shapes `(v, lane)` for VGPR values where only specific lanes hold
+/// the finished reduction.
 fn shapes(
     vec: HashMap<Value, Vec<Sym>>,
     uni: HashMap<Value, Sym>,
     wave: u32,
-) -> HashMap<Value, Shape> {
+) -> (HashMap<Value, Shape>, HashMap<(Value, u32), Shape>) {
     let all = if wave == 64 {
         u64::MAX
     } else {
         u64::from(u32::MAX)
     };
     let mut out = HashMap::new();
+    let mut lane_out = HashMap::new();
     for (v, s) in uni {
         if let Some(sh) = uniform_shape(s, all) {
             out.insert(v, sh);
@@ -718,9 +836,15 @@ fn shapes(
     for (v, lanes) in vec {
         if let Some(sh) = per_lane(&lanes, all) {
             out.insert(v, sh);
+        } else {
+            for (l, &s) in lanes.iter().enumerate() {
+                if let Some(sh) = uniform_shape(s, all) {
+                    lane_out.insert((v, l as u32), sh);
+                }
+            }
         }
     }
-    out
+    (out, lane_out)
 }
 
 fn uniform_shape(s: Sym, all: u64) -> Option<Shape> {
@@ -822,7 +946,7 @@ fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {
         return None;
     }
     match lanes[0] {
-        Sym::K(k) if !inclusive && k == ident => {}
+        Sym::K(k) if !inclusive && op.identity(k) => {}
         Sym::Red { .. } if inclusive => {}
         _ => return None,
     }
@@ -1142,5 +1266,145 @@ mod tests {
             bad_ident[0] = red(None, v0, m0, 1, 1);
             assert_eq!(per_lane(&bad_ident, all), None);
         }
+    }
+
+    #[test]
+    fn scalar_operations_are_wave_level_values_and_lowered_by_the_section() {
+        let w = [
+            sop1(0, 0x3D, 193), // s_or_saveexec_b32 s0, -1
+            vop3(1, 0x101, 128, 256, 0)[0],
+            vop3(1, 0x101, 128, 256, 0)[1], // v_cndmask_b32 v1, 0, v0, s0
+            vop2(1, 0x25, 0xFA, 1),
+            dpp16(1, 0x140, 0xF, 0xF, false), // v_add_nc_u32_dpp v1, v1, v1 row_mirror
+            vop3(4, 0x360, 257, 128 + 15, 0)[0],
+            vop3(4, 0x360, 257, 128 + 15, 0)[1], // v_readlane_b32 s4, v1, 15
+            0x9005_8404,                         // s_lshr_b32 s5, s4, 4
+            0xBF08_8405,                         // s_cmp_gt_u32 s5, 4
+            0x8506_0580,                         // s_cselect_b32 s6, 0, s5
+            sop1(7, 0x03, 126),                  // s_mov_b32 s7, exec_lo
+            vop1(2, 0x01, 6),                    // v_mov_b32 v2, s6
+            sop1(EXEC, 0x03, 0),                 // s_mov_b32 exec_lo, s0
+        ];
+        let p = build(&w, false);
+        let insts = &p.blocks[0].insts;
+        let sec = &sections(&p, 0)[&0];
+        // The shift, the compare and the select; not the read of EXEC.
+        assert_eq!(sec.scalars, HashSet::from([4, 5, 6]));
+        let s4 = insts[3].write(Reg::S(4)).unwrap();
+        let s6 = insts[6].write(Reg::S(6)).unwrap();
+        let v2 = insts[8].write(Reg::V(2)).unwrap();
+        // Lane 15 holds the sum of the row: no shape of its own here, but a value.
+        assert_eq!(sec.shapes.get(&s4), None);
+        assert_eq!(sec.shapes.get(&v2), Some(&Shape::Value(s6)));
+        assert_eq!(sec.why, Some(SCALAR));
+    }
+
+    #[test]
+    fn wave64_single_lane_and_salu_reductions_lower_while_partial_lanes_stay_refused() {
+        use crate::emit::lower::{self, Parts};
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+        let lower_cs = |body: &[u32], lanes: u32| {
+            let mut words = vec![
+                vop1(2, 1, 128), // v_mov_b32 v2, 0
+                vop1(3, 1, 128), // v_mov_b32 v3, 0
+                vop1(8, 1, 128), // v_mov_b32 v8, 0
+                vop1(9, 1, 128), // v_mov_b32 v9, 0
+            ];
+            words.extend_from_slice(body);
+            words.extend([
+                0xDC70_8000,
+                0x007D_0308, // global_store_dword v[8:9], v3, off
+                S_ENDPGM,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 256,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [lanes, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, true, 256).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            lower::lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+                atomic_locks: false,
+                bias_as_gradients: false,
+                narrow_waves: false,
+                wave32_host: true,
+                zero_copy_memory: false,
+                rect_list: false,
+                copy_params: [0; 32],
+                meet_past_barriers: false, wave64_as_wave32: false,
+                view_marks: false,
+            })
+        };
+
+        let mut half_or = vec![sop1(0, 0x25, 193)]; // s_or_saveexec_b64 s[0:1], -1
+        half_or.extend(vop3(1, 0x101, 128, 256, 0)); // v_cndmask_b32 v1, 0, v0, s[0:1]
+        for ctrl in [0xB1, 0x4E, 0x141, 0x140] {
+            half_or.push(vop2(1, 0x1C, 0xFA, 1)); // v_or_b32_dpp v1, v1, v1
+            half_or.push(dpp16(1, ctrl, 0xF, 0xF, false));
+        }
+        half_or.extend([0xD778_0002, 0x0305_8301]); // v_permlanex16_b32 v2, v1, -1, -1
+        half_or.push(vop2(1, 0x1C, 256 + 1, 2)); // v_or_b32 v1, v1, v2
+
+        // Variant 1: combine lower half into lane 63 only (`v_writelane_b32`), then read lane 63
+        // outside the section after narrowing `EXEC` (`s_mov_b64 exec, 1`) in a 128-lane group.
+        let mut lane63 = half_or.clone();
+        lane63.push(vop1(2, 1, 128)); // v_mov_b32 v2, 0
+        lane63.extend(vop3(4, 0x360, 256 + 1, 128, 0)); // v_readlane_b32 s4, v1, 0
+        lane63.extend(vop3(2, 0x361, 4, 128 + 63, 0)); // v_writelane_b32 v2, s4, 63
+        lane63.push(vop2(1, 0x1C, 256 + 2, 1)); // v_or_b32 v1, v2, v1
+        lane63.extend([
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBEFE_0481, // s_mov_b64 exec, 1
+        ]);
+        lane63.extend(vop3(5, 0x360, 256 + 1, 128 + 63, 0)); // v_readlane_b32 s5, v1, 63
+        lane63.push(vop1(3, 1, 5)); // v_mov_b32 v3, s5
+        lane63.push(0xBEFE_0400); // s_mov_b64 exec, s[0:1]
+        lower_cs(&lane63, 128).expect("lane 63 holds all 64 lanes and lowers at the section");
+
+        // Negative twin: lane 0 only holds lanes 0..31, so reading lane 0 stays refused.
+        let mut lane0_partial = half_or.clone();
+        lane0_partial.push(vop1(2, 1, 128));
+        lane0_partial.extend(vop3(4, 0x360, 256 + 1, 128, 0));
+        lane0_partial.extend(vop3(2, 0x361, 4, 128 + 63, 0));
+        lane0_partial.push(vop2(1, 0x1C, 256 + 2, 1));
+        lane0_partial.extend([0xBEFE_0400, 0xBEFE_0481]);
+        lane0_partial.extend(vop3(5, 0x360, 256 + 1, 128, 0)); // v_readlane_b32 s5, v1, 0
+        lane0_partial.push(vop1(3, 1, 5));
+        lane0_partial.push(0xBEFE_0400);
+        let err = lower_cs(&lane0_partial, 128).err();
+        assert!(
+            matches!(err, Some(crate::ShaderError::Unsupported { what: NO_SHAPE, .. })),
+            "{err:?}"
+        );
+
+        // Variant 2: combine the two 32-lane halves in SALU (`s_or_b32`) inside the section.
+        let mut salu_or = half_or;
+        salu_or.extend(vop3(4, 0x360, 256 + 1, 128, 0)); // v_readlane_b32 s4, v1, 0
+        salu_or.extend(vop3(5, 0x360, 256 + 1, 128 + 32, 0)); // v_readlane_b32 s5, v1, 32
+        salu_or.extend([
+            0x8806_0504, // s_or_b32 s6, s4, s5
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            vop1(3, 1, 6), // v_mov_b32 v3, s6
+        ]);
+        lower_cs(&salu_or, 128).expect("SALU-combined wave64 reduction lowers");
     }
 }

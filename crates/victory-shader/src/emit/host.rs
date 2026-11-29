@@ -755,6 +755,7 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         zero_copy_memory: false,
         rect_list: false,
         copy_params: [0; 32],
+        meet_past_barriers: false, wave64_as_wave32: false,
         view_marks: false,
     })?;
     Ok(HostShader {
@@ -1273,6 +1274,9 @@ pub enum View<'a> {
     Levels(u32, u32),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A structured buffer UAV of this many dwords of elements of this many
+    /// bytes, zeroed.
+    StructuredUav(u32, u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1315,16 +1319,18 @@ pub fn view_strides(views: &[View]) -> Vec<u32> {
         DXGI_FORMAT_R32G32B32A32_SINT | DXGI_FORMAT_R16G16B16A16_SINT | DXGI_FORMAT_R32G32_SINT
         | DXGI_FORMAT_R8G8B8A8_SINT | DXGI_FORMAT_R16G16_SINT | DXGI_FORMAT_R32_SINT
         | DXGI_FORMAT_R8G8_SINT | DXGI_FORMAT_R16_SINT | DXGI_FORMAT_R8_SINT => super::VIEW_INTEGER | super::VIEW_SIGNED,
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16_FLOAT => super::VIEW_F16,
         _ => 0,
     };
     views
         .iter()
         .map(|v| match *v {
             View::Buffer { stride: Stride::Raw, .. } | View::RawUav(_) => 4,
+            View::StructuredUav(_, n) => n,
             View::Buffer { stride: Stride::Typed, .. } => 16,
             View::Buffer { stride: Stride::Structured(n), .. } => n,
             View::Buffer { stride: Stride::Format(f, n), .. } | View::TypedUav(f, _, n) => n | kind(f),
-            View::HalfUav(_) => 8,
+            View::HalfUav(_) => 8 | super::VIEW_F16,
             _ => 0,
         })
         .collect()
@@ -1642,20 +1648,28 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) | View::TypedUav(..) => {
+                    View::RawUav(_) | View::StructuredUav(..) | View::HalfUav(_) | View::TypedUav(..) => {
                         // (dwords, format, elements, flags)
-                        let (n, format, elements, flags) = match *v {
+                        let (n, format, elements, flags, structure) = match *v {
                             View::HalfUav(e) => (
                                 2 * e,
                                 DXGI_FORMAT_R16G16B16A16_FLOAT,
                                 e,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
+                                0,
+                            ),
+                            View::StructuredUav(n, bytes) => (
+                                n,
+                                DXGI_FORMAT_UNKNOWN,
+                                n * 4 / bytes,
+                                D3D12_BUFFER_UAV_FLAG_NONE,
+                                bytes,
                             ),
                             View::TypedUav(format, e, bytes) => {
-                                ((e * bytes).div_ceil(4), format, e, D3D12_BUFFER_UAV_FLAG_NONE)
+                                ((e * bytes).div_ceil(4), format, e, D3D12_BUFFER_UAV_FLAG_NONE, 0)
                             }
                             View::RawUav(n) => {
-                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
+                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW, 0)
                             }
                             _ => unreachable!(),
                         };
@@ -1672,6 +1686,7 @@ impl Host {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
                                     Flags: flags,
+                                    StructureByteStride: structure,
                                     ..Default::default()
                                 },
                             },

@@ -45,7 +45,7 @@
 //!   use title memory (below) root SRVs and UAVs are title memory instead;
 //!   elsewhere [`HostShader::root_srvs`] and [`HostShader::root_uavs`] now
 //!   hold only the host's own tables (`VIEW_STRIDES`).
-//! * **Vertex fetch** (added 2026-11-23). Grand Theft Auto VI's mesh and
+//! * **Vertex fetch** (added 2026-11-23). the game's mesh and
 //!   vertex programs fetch vertices themselves with typed-format loads
 //!   (`tbuffer_load_format_*`): the format (8_8_8_8 unorm, 16_16 snorm,
 //!   2_10_10_10 unorm, 8_8_8_8 and 16_16_16_16 uint...) is in the
@@ -227,6 +227,8 @@ mod lower;
 mod rect;
 pub use rect::{rectangle_gs, right_angle};
 #[cfg(test)]
+mod export_tests;
+#[cfg(test)]
 mod gfx_refusal_tests;
 #[cfg(test)]
 mod mask_tests;
@@ -256,10 +258,37 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+thread_local! {
+    /// The form the translation of the program in hand was made in (`VICTORY_FORM_LOG`): the first
+    /// (innermost) form that succeeded; `None` is the plain one.
+    static FORM: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_form(f: &'static str) {
+    FORM.with(|c| if c.get().is_none() { c.set(Some(f)) });
+}
+
+fn tagged<T>(h: T, f: &'static str) -> T {
+    note_form(f);
+    h
+}
+
+fn tag<T>(r: Result<T, ShaderError>, f: &'static str) -> Result<T, ShaderError> {
+    if r.is_ok() {
+        note_form(f);
+    }
+    r
+}
+
+/// The form of the last successful [`translate_with`] on this thread.
+pub fn last_form() -> &'static str {
+    FORM.with(|c| c.get()).unwrap_or("plain")
+}
+
 pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCKS, ATOMIC_LOCKS_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_F16, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS, VIEW_WRITES,
     VIEW_WRITES_BYTES,
 };
@@ -286,6 +315,42 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// The environment switches the translator reads while it translates, besides
+/// [`loop_limit`]'s: each one changes what a translation is, so a cache of
+/// translations must key on them too (`victory-gpu`'s does). Without that, a
+/// warm cache serves translations made without the switch, so a debug switch
+/// does nothing, and a translation made with one is served to later runs
+/// without it.
+pub const TRANSLATION_SWITCHES: &[&str] = &[
+    "VICTORY_DEBUG_PS",
+    "VICTORY_DEBUG_PS_RED",
+    "VICTORY_DEBUG_VS_PARAM",
+    "VICTORY_DEBUG_VS_POS",
+    "VICTORY_DEBUG_VS_TRI",
+    "VICTORY_NO_ENDLESS_SKIPS",
+    "VICTORY_NO_LOCKSTEP",
+    "VICTORY_NO_LOCKSTEP_WAVES",
+    "VICTORY_NO_REJOIN",
+    "VICTORY_NO_STEP_LOOPS",
+    "VICTORY_F16_RNE",
+];
+
+/// The [`TRANSLATION_SWITCHES`] that are set, as `NAME=value` lines in the
+/// list's order; empty when none is. Read once per process.
+pub fn translation_switches() -> &'static str {
+    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SET.get_or_init(|| switches_from(|name| std::env::var_os(name)))
+}
+
+/// [`translation_switches`] from `get` instead of the environment. Pure, for
+/// testing.
+fn switches_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+    TRANSLATION_SWITCHES
+        .iter()
+        .filter_map(|name| get(name).map(|v| format!("{name}={}\n", v.to_string_lossy())))
+        .collect()
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -401,6 +466,20 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// The input element (a `uint`) a vertex program that is not guessed reads its rectangle's index
+/// from when translated with [`Options::rect_list`]: the draw's first rectangle, then one an
+/// instance (the host steps it per instance from the draw's first rectangle).
+pub const RECT_INDEX: &str = "RECTINDEX";
+
+/// How a dword of an LDS write is made under [`Options::wave_slot_merges`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SlotMerge {
+    #[default]
+    Store,
+    Or,
+    MaxI32,
+}
+
 /// How a translation is made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Options {
@@ -428,6 +507,25 @@ pub struct Options {
     /// memory (module notes, "Wave64 on a 32-lane host"). Implies
     /// [`Self::narrow_waves`]. Off for D3D12.
     pub wave32_host: bool,
+    /// With [`Self::narrow_waves`] and without [`Self::wave32_host`]: a wave64 compute program
+    /// that would declare `WaveSize(64)` declares `WaveSize(32)` instead, and its wave operations
+    /// run over the host's 32-lane waves. Each console wave of a group is two host waves that
+    /// know nothing of each other: ballots, first-lane reads, `v_readlane`, reductions and prefix
+    /// sums see the 32 lanes of the thread's host wave (lanes 32 to 63 of the console's wave are
+    /// lanes 0 to 31 of the other host wave), and the thread id is the console's. For Metal
+    /// Shader Converter, which refuses any wave size but 32 (`IRErrorCodeUnsupportedWaveSize`,
+    /// "Wave size is not supported. Must be 32."). A group of one console wave whose lanes share
+    /// LDS where no barrier can be placed is refused. The native
+    /// host's `VICTORY_WAVE_MODE`. Off by default.
+    pub wave64_as_wave32: bool,
+    /// With [`Self::wave64_as_wave32`]: LDS writes (by byte offset in the program) that publish a
+    /// console wave's result in a slot both of its host waves write, each with its own half of
+    /// the result, made so that the slot holds the console's: per dword of the write (two for
+    /// `ds_write2_b32`), a store, an atomic OR (a flag any lane may set) or a signed atomic max
+    /// (the maximum of non-negative floats), into LDS zeroed at the program's start, before a
+    /// group barrier. For programs listed by the native host (`native::shaders`), whose
+    /// readers read those slots only after a barrier.
+    pub wave_slot_merges: &'static [(u32, [SlotMerge; 2])],
     /// The host's title memory is the memory the GPU reads and writes (the native Metal
     /// host: one buffer per pool, no copies): accesses at computed addresses still go through
     /// the page table of "Title memory" to find the host view, but mark nothing, so the
@@ -439,6 +537,9 @@ pub struct Options {
     /// attribute is read for the rectangle's three corners (instance-stepped, so one instance is a
     /// rectangle) and the vertex id 0 to 3 picks a corner, the fourth being the sum of two corners
     /// less the right-angle one, found from the first two-channel float fetch (the position).
+    /// A vertex shader that is not guessed (a stream pipeline's) runs its body for the three
+    /// corners instead, each reading its own vertex id and attribute elements, and the fourth
+    /// corner completes their outputs, the position's included (`lower::RectOut`, [`RECT_INDEX`]).
     pub rect_list: bool,
     /// A guessed graphics vertex shader that must also write these parameters (bit n: `TEXCOORD`
     /// n, undefined values) because its pixel shader reads them.
@@ -453,6 +554,71 @@ pub struct Options {
     /// it stores nothing and a count of EXEC leaves it out.
     /// Guess: that is what the console's lanes past the count do (`docs/native-host.md`).
     pub thread_counts: bool,
+    /// A mesh program's per-vertex outputs are declared in the order that leaves Metal's
+    /// vertex record the fewest holes ([`mesh_record_order`]), not in the signature's: the
+    /// stages link by semantic, so the order is free, and the holes alone took some of the
+    /// title's mesh programs past Metal's 32 KiB.
+    pub mesh_repack: bool,
+    /// Experiment, off by default: a mesh program whose outputs are still past Metal's 32 KiB
+    /// ([`mesh_output_bytes`]) leaves out its clip distances (`SV_ClipDistance`), which the
+    /// converter counts twice (before the position and again as values). Not exact: D3D12
+    /// clips on them, so what they would clip away is drawn. Only for a program Metal would
+    /// refuse anyway, whose pixel shaders do not read them (Metal refuses a fragment input no
+    /// mesh output writes).
+    pub mesh_fit: bool,
+}
+
+/// Metal's limit on a mesh program's outputs (vertices times the vertex record plus primitives
+/// times the primitive record), in bytes.
+pub const MESH_OUTPUT_LIMIT: u32 = 32 * 1024;
+
+/// A mesh program's output bytes as Metal counts them: `vertices` records of `outputs` and
+/// `primitives` of `prims`, each `(kind, columns)` in declaration order ([`mesh_record_bytes`];
+/// a primitive's elements are each aligned to their own size too, an inference: the title's
+/// refused programs have none).
+fn mesh_output_bytes(outputs: &[(u8, u8)], prims: &[(u8, u8)], vertices: u32, primitives: u32) -> u32 {
+    let place = |end: u32, size: u32| end.next_multiple_of(size) + size;
+    let prim = prims.iter().filter(|e| e.1 > 0).fold(0, |end, e| place(end, 4 * u32::from(e.1)));
+    vertices * mesh_record_bytes(outputs) + primitives * prim
+}
+
+/// The bytes of a Metal mesh vertex record of elements `(DXIL semantic kind, columns)` in
+/// declaration order, as Apple's converter lays them out: its clip distances first, 4 bytes
+/// each, then `SV_Position` at the next multiple of 16, then every other element (the clip
+/// distances again among them) aligned to its own size, `4 * cols` (12 for three columns).
+/// Measured: this gives the sizes of Metal's `Total mesh size` refusals of the title's mesh
+/// programs (34816 bytes = 128 vertices of 272), and pragy's VIctory found the same for D3DMetal.
+fn mesh_record_bytes(elements: &[(u8, u8)]) -> u32 {
+    let place = |end: u32, size: u32| end.next_multiple_of(size) + size;
+    let clip: u32 = elements.iter().filter(|e| e.0 == 6).map(|e| u32::from(e.1)).sum();
+    elements
+        .iter()
+        .filter(|e| e.0 != 3 && e.1 > 0)
+        .fold(place(4 * clip, 16), |end, e| place(end, 4 * u32::from(e.1)))
+}
+
+/// An order of mesh vertex elements `(kind, columns)` for [`mesh_record_bytes`] with few holes:
+/// from the position's end, each step takes the widest element that needs no padding, else the
+/// one that needs the least. The position stays first; elements of no columns keep their place
+/// relative to it.
+fn mesh_record_order(elements: &[(u8, u8)]) -> Vec<usize> {
+    let place = |end: u32, size: u32| end.next_multiple_of(size) + size;
+    let clip: u32 = elements.iter().filter(|e| e.0 == 6).map(|e| u32::from(e.1)).sum();
+    let mut end = place(4 * clip, 16);
+    let (mut order, mut left): (Vec<usize>, Vec<usize>) =
+        (0..elements.len()).partition(|&n| elements[n].0 == 3 || elements[n].1 == 0);
+    while !left.is_empty() {
+        let size = |n: usize| 4 * u32::from(elements[n].1);
+        let (at, &n) = left
+            .iter()
+            .enumerate()
+            .min_by_key(|&(at, &n)| (end.next_multiple_of(size(n)) - end, u32::MAX - size(n), at))
+            .expect("left");
+        end = place(end, size(n));
+        order.push(n);
+        left.remove(at);
+    }
+    order
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -463,6 +629,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    FORM.with(|c| c.set(None));
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -499,6 +666,179 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
     emit_with(&c, &native, &p, &st, &io, &res, options)
 }
 
+/// Whether a refused program may be tried again by [`rejoin`]: wave64 compute on a 32-lane host,
+/// whose console waves are each two host waves. `VICTORY_NO_REJOIN=1` leaves it refused (for
+/// comparisons).
+fn rejoins(native: &NativeProgram, options: &Options) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    options.wave32_host
+        && native.wave64
+        && cs.threads.iter().product::<u32>() > 32
+        && std::env::var_os("VICTORY_NO_REJOIN").is_none()
+}
+
+/// A refused wave64 compute program on a 32-lane host, made again where the two host waves of a
+/// console wave can meet in more places. Only programs refused without it come here, so what
+/// translated before keeps its output byte for byte. In order:
+///
+/// 1. The halves also meet in blocks that a block where they meet hands every lane on to
+///    ([`lower::handed_on_blocks`]): past one of the title's barriers, across a branch the
+///    console waves of the group take apart, at the join. On the way there, a first lane read of
+///    lane 0 is the lower half's, which the join hands to both halves; and a first lane read
+///    where EXEC holds at most one lane of the group is that lane's own half's (see
+///    [`lower::Parts::meet_past_barriers`]).
+/// 2. The same, on the program without the `s_cbranch_execz` skips that only save work
+///    ([`lower::idle_skips`]): every lane then runs the skipped code under EXEC, and what reads
+///    across the halves there is where every lane arrives. (The idea is 64bitmango's,
+///    VIctory-macOS 734af2b.)
+///
+/// `None`: still refused; the caller reports the first refusal.
+fn rejoin(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Option<HostShader> {
+    if let Ok(h) = emit_meeting(c, native, p, st, io, res, options) {
+        note_form("halves-barriers");
+        return Some(h);
+    }
+    without_skips(c, native, &lower::idle_skips(p, st, false), options, false)
+}
+
+/// The last retry of a wave64 compute program still refused because the halves of a console
+/// wave cannot meet: [`rejoin`]'s second form, with the skips over loops that count by scalars
+/// alone left out too (`loops` in [`lower::idle_skips`]). Only where every earlier form refuses,
+/// so that what they made stays as it was. (The idea is victory-fork's `ir::without_skips`,
+/// fxceless, GPL-3.0.)
+fn rejoin_loops(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    options: Options,
+) -> Option<HostShader> {
+    let more = lower::idle_skips(p, st, true);
+    if more == lower::idle_skips(p, st, false) {
+        return None;
+    }
+    without_skips(c, native, &more, options, true)
+}
+
+/// The program with the `s_cbranch_execz` skips at `skips` made `s_nop`s, built again and emitted
+/// by [`emit_meeting`]. `None` when there is no skip or that fails.
+/// `uniform`: when that fails, tried again with the blocks only the group's uniform branches
+/// decide as exchange sites (`ir::Program::uniform_branches`): a loop left in code every lane now
+/// runs, counted by scalars, is one the group runs together.
+fn without_skips(
+    c: &Container,
+    native: &NativeProgram,
+    skips: &[usize],
+    options: Options,
+    uniform: bool,
+) -> Option<HostShader> {
+    let (q, st, io, res) = skipped(c, native, skips, options)?;
+    let form = if uniform { "loop-skip" } else { "idle-skip" };
+    let r = emit_meeting(c, native, &q, &st, &io, &res, options);
+    if r.is_ok() || !uniform {
+        return r.ok().map(|h| tagged(h, form));
+    }
+    let q = ir::Program { uniform_branches: true, saveexec_copies: true, ..q };
+    let st = structure::structure(&q).ok()?;
+    let r = emit_fast(c, native, &q, &st, &io, &res, options, true);
+    r.ok().map(|h| tagged(h, form))
+}
+
+/// The program with the `s_cbranch_execz` skips at `skips` made `s_nop`s, built again with its
+/// structure, IO and resources. `None` when there is no skip or that fails.
+fn skipped(
+    c: &Container,
+    native: &NativeProgram,
+    skips: &[usize],
+    options: Options,
+) -> Option<(ir::Program, structure::Structured, io::Io, resource::Resources)> {
+    if skips.is_empty() {
+        return None;
+    }
+    const S_NOP: u32 = 0xBF80_0000;
+    let mut code = native.patched_code();
+    for &at in skips {
+        code.get_mut(at..at + 4)?.copy_from_slice(&S_NOP.to_le_bytes());
+    }
+    let (q, st) = crate::range::build_with_thread_counts(
+        &code,
+        native.wave64,
+        native.vgprs,
+        options.thread_counts,
+    )
+    .ok()?;
+    let st = st.ok()?;
+    let computed_buffers = options.zero_copy_memory;
+    let res = resource::track_graphics(&q, &native.layout, native.stage, Some(&st), computed_buffers).ok()?;
+    let io = io::raise_graphics(&q, native, graphics::is_guessed(c)).ok()?;
+    Some((q, st, io, res))
+}
+
+/// The last retry of a wave64 compute program still refused because the halves of a console
+/// wave cannot meet: the meeting retry's form (`uniform_branches`, `meet_halves`) with a block on
+/// a cycle taken as one the group runs together when it is control dependent on the group's
+/// uniform branches alone (`ir::Program::dependent_cycles`): a loop the group counts by scalars,
+/// with a barrier in it, whose body holds a wave vote's `if`. Tried on the program, then on it
+/// without the skips that only save work, a skip inside such a loop included
+/// ([`lower::idle_skips_with`], `inner`). Only where every earlier form refuses, so that what
+/// they made stays as it was.
+fn in_step_loops(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Option<HostShader> {
+    let form = |q: &ir::Program| ir::Program {
+        uniform_branches: true,
+        meet_halves: true,
+        saveexec_copies: true,
+        dependent_cycles: true,
+        uniform_regions: true,
+        ..q.clone()
+    };
+    if std::env::var_os("VICTORY_NO_STEP_LOOPS").is_some() {
+        return None;
+    }
+    let q = form(p);
+    if let Ok(h) = structure::structure(&q).and_then(|st| emit_chain(c, native, &q, &st, io, res, options)) {
+        return Some(tagged(h, "step-loops"));
+    }
+    let (q, _, io, res) = skipped(c, native, &lower::idle_skips_with(p, st, true, true), options)?;
+    let q = form(&q);
+    let st = structure::structure(&q).ok()?;
+    emit_chain(c, native, &q, &st, &io, &res, options).ok().map(|h| tagged(h, "step-loops-idle-skip"))
+}
+
+/// [`emit_with`] where the halves also meet past the blocks where they meet
+/// ([`lower::Parts::meet_past_barriers`]).
+fn emit_meeting(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    match emit_fast(c, native, p, st, io, res, options, true) {
+        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
+            tag(lockstep::retry(c, native, p, io, res, options, true), "lockstep-meet")
+        }
+        r => r,
+    }
+}
+
 /// Emits a program whose earlier stages already ran, without write marks.
 pub fn emit(
     c: &Container,
@@ -512,7 +852,9 @@ pub fn emit(
 }
 
 /// [`emit`] made as `options` say. A refused compute program of one console wave on a 32-lane
-/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's.
+/// host is tried again in lockstep (`lockstep.rs`); its refusal is then lockstep's. A wave64
+/// compute program still refused because the halves of a console wave cannot meet is tried
+/// again by [`rejoin`].
 pub fn emit_with(
     c: &Container,
     native: &NativeProgram,
@@ -522,15 +864,313 @@ pub fn emit_with(
     res: &resource::Resources,
     options: Options,
 ) -> Result<HostShader, ShaderError> {
-    match emit_fast(c, native, p, st, io, res, options) {
-        Err(ShaderError::Unsupported { .. }) if lockstep::fits(native, st, &options) => {
-            lockstep::retry(c, native, p, io, res, options)
+    let made = emit_chain(c, native, p, st, io, res, options);
+    // A group of several console waves, still refused: each console wave in lockstep, its two
+    // host waves meeting each other alone (`lockstep::fits_waves`). After every other form.
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { .. }) if lockstep::fits_waves(native, st, &options) => {
+            tag(lockstep::retry(c, native, p, io, res, options, false), "lockstep-console-wave").map_err(|_| e)
+        }
+        r => r,
+    };
+    // Still refused: without the `s_cbranch_execz` skips the console can take only by never
+    // ending ([`endless_skips`]), the whole chain again. Last, so that what translates today is
+    // made as before; the first refusal kept where that fails too.
+    match made {
+        // VICTORY_NO_ENDLESS_SKIPS=1: refuse as before (for comparisons).
+        Err(e @ ShaderError::Unsupported { .. }) if std::env::var_os("VICTORY_NO_ENDLESS_SKIPS").is_none() => {
+            without_endless_skips(c, native, p, options).map(|h| tagged(h, "endless-skip")).ok_or(e)
         }
         r => r,
     }
 }
 
-/// [`emit_with`] without the lockstep fallback.
+/// [`emit_with`] without its last two retries: the forms that the retries in between start
+/// again from, so that the last retries change nothing those forms make.
+fn emit_chain(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    options: Options,
+) -> Result<HostShader, ShaderError> {
+    if options.wave64_as_wave32 && !options.wave32_host && !options.wave_slot_merges.is_empty() && p.slot_merges.is_empty() {
+        // Each listed offset must be an LDS write of the program, or the list is not its.
+        let writes = |at: u32| {
+            p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                i.machine.offset == at as usize && matches!(i.name(), "ds_write_b32" | "ds_write2_b32")
+            })
+        };
+        if let Some(&(at, _)) = options.wave_slot_merges.iter().find(|m| !writes(m.0)) {
+            return Err(ShaderError::Unsupported {
+                offset: at as usize,
+                what: "a merged LDS write the program does not have",
+            });
+        }
+        let q = ir::Program { slot_merges: options.wave_slot_merges.to_vec(), ..p.clone() };
+        return tag(emit_chain(c, native, &q, st, io, res, options), "slot-merges");
+    }
+    // Whether the first try was refused for want of a meeting of the halves, whatever lockstep's
+    // retry then says ([`in_step_loops`]).
+    let mut unmet = false;
+    let made = match emit_fast(c, native, p, st, io, res, options, false) {
+        Err(ShaderError::Unsupported { what, .. }) if lockstep::fits(native, st, &options) => {
+            unmet = matches!(what, lower::FIRST_LANE | lower::DIVERGENT_EXCHANGE);
+            tag(lockstep::retry(c, native, p, io, res, options, false), "lockstep64")
+        }
+        r => r,
+    };
+    // A join of EXEC whose edges bring what an `s_*_saveexec` saved (a whole-wave section in a
+    // loop) is that EXEC: tried again with those copies followed (`ir::Program::
+    // saveexec_copies`), only here, so that what translated before is made as before. The
+    // program's values are the same, so its resources and IO are too.
+    let made = match made {
+        // A 16-bit wave sum across the halves, made as the console makes it
+        // (`ir::Program::exact_half_sums`); the first try's refusal kept where that fails.
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64 && !p.exact_half_sums && what == lower::HALF_SUM_ACROSS =>
+        {
+            let q = ir::Program { exact_half_sums: true, ..p.clone() };
+            structure::structure(&q)
+                .and_then(|st| emit_chain(c, native, &q, &st, io, res, options))
+                .map(|h| tagged(h, "exact-half-sums"))
+                .map_err(|_| e)
+        }
+        r => r,
+    };
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64
+                && !p.saveexec_copies
+                && what.starts_with("a lane-mask join of an untracked mask") =>
+        {
+            let q = ir::Program { saveexec_copies: true, ..p.clone() };
+            structure::structure(&q)
+                .and_then(|st| emit_chain(c, native, &q, &st, io, res, options))
+                .map(|h| tagged(h, "saveexec-copies"))
+                .map_err(|_| e)
+        }
+        r => r,
+    };
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64
+                && options.wave32_host
+                && !p.uniform_branches
+                && what == lower::DIVERGENT_EXCHANGE =>
+        {
+            let q = ir::Program { uniform_branches: true, saveexec_copies: true, ..p.clone() };
+            structure::structure(&q)
+                .and_then(|st| emit_chain(c, native, &q, &st, io, res, options))
+                .map(|h| tagged(h, "uniform-branches"))
+                .map_err(|_| e)
+        }
+        r => r,
+    };
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if matches!(what, lower::FIRST_LANE | lower::DIVERGENT_EXCHANGE) && rejoins(native, &options) =>
+        {
+            rejoin(c, native, p, st, io, res, options).ok_or(e)
+        }
+        r => r,
+    };
+    // Still refused for want of a meeting: without the skips over loops that count by scalars
+    // too ([`rejoin_loops`]). After every other form, so that what translates today is made as
+    // before; the first refusal kept where that fails too.
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if matches!(what, lower::FIRST_LANE | lower::DIVERGENT_EXCHANGE)
+                && rejoins(native, &options)
+                && !p.uniform_branches =>
+        {
+            rejoin_loops(c, native, p, st, options).ok_or(e)
+        }
+        r => r,
+    };
+    // An exchange between host waves in divergent code that the forms above refused: tried again
+    // with blocks only the group's uniform branches decide as exchange sites
+    // (`ir::Program::uniform_branches`) and with the halves meeting in divergent code
+    // (`ir::Program::meet_halves`, `lower::meet`); the refusal kept where that fails. Last, so
+    // that what translates today is made as before.
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64
+                && options.wave32_host
+                && !p.uniform_branches
+                && matches!(what, lower::DIVERGENT_EXCHANGE | lower::FIRST_LANE) =>
+        {
+            let q = ir::Program { uniform_branches: true, meet_halves: true, saveexec_copies: true, ..p.clone() };
+            structure::structure(&q)
+                .and_then(|st| emit_chain(c, native, &q, &st, io, res, options))
+                .map(|h| tagged(h, "meet"))
+                .map_err(|_| e)
+        }
+        r => r,
+    };
+    // Still refused: the same uniform branches, with a first-lane read of a buffer load at one
+    // address for every lane taken for the group's uniform value (`ir::Program::uniform_loads`):
+    // a loop whose count the group's waves read so (a compaction that walks a count it loads,
+    // barriers in its body) is one the group runs together. Last, so that what translates today
+    // is made as before; the first refusal kept where it fails too.
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64
+                && options.wave32_host
+                && !p.uniform_loads
+                && !p.uniform_branches
+                && matches!(what, lower::DIVERGENT_EXCHANGE | lower::FIRST_LANE) =>
+        {
+            let q = ir::Program { uniform_branches: true, uniform_loads: true, saveexec_copies: true, ..p.clone() };
+            structure::structure(&q)
+                .and_then(|st| emit_with(c, native, &q, &st, io, res, options))
+                .map(|h| tagged(h, "uniform-loads"))
+                .map_err(|_| e)
+        }
+        r => r,
+    };
+    // Still refused there: with loops the group counts taken as run together where their blocks
+    // depend on uniform branches alone ([`in_step_loops`]). Last, so that what translates today is
+    // made as before; the first refusal kept where that fails too.
+    let made = match made {
+        Err(e @ ShaderError::Unsupported { what, .. })
+            if native.wave64
+                && options.wave32_host
+                && !p.uniform_branches
+                && (unmet || matches!(what, lower::DIVERGENT_EXCHANGE | lower::FIRST_LANE))
+                && rejoins(native, &options) =>
+        {
+            in_step_loops(c, native, p, st, io, res, options).ok_or(e)
+        }
+        r => r,
+    };
+    made
+}
+
+/// The `s_cbranch_execz` skips (by byte offset) a terminating run of the program never takes:
+/// a skip right after `s_and_saveexec_b64 D, M` (which sets SCC to EXEC != 0) to a block that
+/// only restores EXEC from D (with `s_nop`s and waits) and branches on `s_cbranch_scc0` back to
+/// a block from which straight code, writing neither EXEC nor M, comes back to the saveexec.
+/// Taken once, the skip leaves SCC 0, so the branch goes back; EXEC is again what it was before
+/// the saveexec and M is unchanged, so EXEC & M is again 0 and the skip is taken again: the
+/// console loops for ever. In every run that ends the skip is not taken, so making it an
+/// `s_nop` changes nothing such a run does. (The water volumetrics' loops over the depth
+/// slices: the compiler's skip over the stores of a slice, inside a loop it counts in SGPRs.)
+pub(crate) fn endless_skips(p: &ir::Program) -> Vec<usize> {
+    use crate::gfx10;
+    use crate::ir::{EXEC, Exit, Reg};
+    let regs = |code: u8| [Reg::S(code), Reg::S(code + 1)];
+    let mut found = Vec::new();
+    for (bi, block) in p.blocks.iter().enumerate() {
+        let n = block.insts.len();
+        if n < 2 || block.insts[n - 1].name() != "s_cbranch_execz" {
+            continue;
+        }
+        let Exit::Branch { taken: bt, .. } = block.exit else { continue };
+        let save = &block.insts[n - 2];
+        if save.name() != "s_and_saveexec_b64" {
+            continue;
+        }
+        let gfx10::Fields::Sop {
+            dst: Some(gfx10::Operand::Scalar { code: d, dwords: 2 }),
+            src,
+            ..
+        } = &save.fields
+        else {
+            continue;
+        };
+        let (d, m) = match src[..] {
+            [gfx10::Operand::Scalar { code: m, dwords: 2 }] if m != EXEC && m != *d && m + 1 != *d && *d + 1 != m => (*d, m),
+            _ => continue,
+        };
+        // The skip's target: the restore of EXEC from D, then `s_cbranch_scc0` back.
+        let target = &p.blocks[bt];
+        let Exit::Branch { taken: bh, .. } = target.exit else { continue };
+        let Some((branch, body)) = target.insts.split_last() else { continue };
+        if branch.name() != "s_cbranch_scc0" {
+            continue;
+        }
+        let restores = body.iter().filter(|i| i.name() == "s_mov_b64").all(|i| {
+            matches!(&i.fields, gfx10::Fields::Sop {
+                dst: Some(gfx10::Operand::Scalar { code: EXEC, dwords: 2 }),
+                src,
+                ..
+            } if matches!(src[..], [gfx10::Operand::Scalar { code, dwords: 2 }] if code == d))
+        });
+        let only = body
+            .iter()
+            .all(|i| matches!(i.name(), "s_mov_b64" | "s_nop") || i.name().starts_with("s_waitcnt"));
+        if !restores || !only || !body.iter().any(|i| i.name() == "s_mov_b64") {
+            continue;
+        }
+        if body.iter().any(|i| i.writes.iter().any(|w| w.0 == Reg::Scc)) {
+            continue;
+        }
+        // Back to the saveexec by straight code that writes neither EXEC nor M.
+        let keeps = |i: &ir::Inst| {
+            !i.writes.iter().any(|w| regs(EXEC).contains(&w.0) || regs(m).contains(&w.0))
+                && !matches!(i.fields, gfx10::Fields::Sopp { .. } if i.name() != "s_nop" && !i.name().starts_with("s_waitcnt"))
+        };
+        let mut at = bh;
+        let mut straight = false;
+        for _ in 0..p.blocks.len() {
+            let b = &p.blocks[at];
+            if at == bi {
+                straight = b.insts[..n - 2].iter().all(keeps);
+                break;
+            }
+            let Exit::Jump(next) = b.exit else { break };
+            // (a block ended by `s_branch`: its last instruction is the jump itself)
+            let rest = match b.insts.split_last() {
+                Some((l, r)) if l.name() == "s_branch" => r,
+                _ => &b.insts[..],
+            };
+            if !rest.iter().all(keeps) {
+                break;
+            }
+            at = next;
+        }
+        if straight {
+            found.push(block.insts[n - 1].machine.offset);
+        }
+    }
+    found
+}
+
+/// [`emit_with`] of the program with its [`endless_skips`] made `s_nop`s. `None` when it has
+/// none or that is refused too.
+fn without_endless_skips(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    options: Options,
+) -> Option<HostShader> {
+    let skips = endless_skips(p);
+    if skips.is_empty() {
+        return None;
+    }
+    const S_NOP: u32 = 0xBF80_0000;
+    let mut code = native.patched_code();
+    for &at in &skips {
+        code.get_mut(at..at + 4)?.copy_from_slice(&S_NOP.to_le_bytes());
+    }
+    let (q, st) = crate::range::build_with_thread_counts(
+        &code,
+        native.wave64,
+        native.vgprs,
+        options.thread_counts,
+    )
+    .ok()?;
+    let st = st.ok()?;
+    let res = resource::track_graphics(&q, &native.layout, native.stage, Some(&st), options.zero_copy_memory).ok()?;
+    let io = io::raise_graphics(&q, native, graphics::is_guessed(c)).ok()?;
+    emit_with(c, native, &q, &st, &io, &res, options).ok()
+}
+
+/// [`emit_with`] without the lockstep fallback. `meet`: see [`lower::Parts::meet_past_barriers`].
+#[allow(clippy::too_many_arguments)]
 fn emit_fast(
     c: &Container,
     native: &NativeProgram,
@@ -539,6 +1179,7 @@ fn emit_fast(
     io: &io::Io,
     res: &resource::Resources,
     options: Options,
+    meet: bool,
 ) -> Result<HostShader, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -571,6 +1212,15 @@ fn emit_fast(
             row += 1;
         }
     }
+    // A mesh program's vertex elements in the order of the fewest holes (`Options::mesh_repack`).
+    if native.stage == HwStage::Ms && options.mesh_repack {
+        let layout: Vec<(u8, u8)> = outputs.iter().map(|e| (e.kind, if e.row.is_some() { e.cols } else { 0 })).collect();
+        let order = mesh_record_order(&layout);
+        let picked: Vec<(u8, u8)> = order.iter().map(|&n| layout[n]).collect();
+        if mesh_record_bytes(&picked) < mesh_record_bytes(&layout) {
+            outputs = order.iter().map(|&n| outputs[n].clone()).collect();
+        }
+    }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
@@ -600,11 +1250,23 @@ fn emit_fast(
     for e in &mut prims {
         e.interp = 1;
     }
+    // Clip distances left out of a mesh program still past the limit (`Options::mesh_fit`).
+    if let (true, crate::native::StageIo::Ms(ms)) = (options.mesh_fit, &native.io) {
+        let layout = |els: &[container::SigElement]| -> Vec<(u8, u8)> {
+            els.iter().map(|e| (e.kind, if e.row.is_some() { e.cols } else { 0 })).collect()
+        };
+        let bytes = |o: &[container::SigElement]| {
+            mesh_output_bytes(&layout(o), &layout(&prims), ms.max_vertices, ms.max_primitives)
+        };
+        if bytes(&outputs) > MESH_OUTPUT_LIMIT {
+            outputs.retain(|e| e.kind != 6);
+        }
+    }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0
     // from runtime info version 2 on.
     // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (Grand Theft Auto VI's do).
+    // when the HLSL group fills its waves (the game's do).
     let mesh_stride = match &native.io {
         crate::native::StageIo::Ms(ms) => {
             let psv = c.part(FourCC::PSV0).map(|p| p.data);
@@ -635,6 +1297,8 @@ fn emit_fast(
         zero_copy_memory: options.zero_copy_memory,
         rect_list: options.rect_list,
         copy_params: options.copy_params,
+        meet_past_barriers: meet,
+        wave64_as_wave32: options.wave64_as_wave32 && !options.wave32_host,
     };
     let guessed = graphics::is_guessed(c);
     let l = match lower::lower_graphics(&parts(st, res), guessed) {
@@ -649,7 +1313,7 @@ fn emit_fast(
             let Some(q) = ir::keep_lanes_to_end(p) else {
                 return Err(e);
             };
-            return emit_fast(c, native, &q, &structure::structure(&q)?, io, res, options);
+            return emit_fast(c, native, &q, &structure::structure(&q)?, io, res, options, meet);
         }
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
@@ -800,6 +1464,79 @@ mod tests {
         assert_eq!(parse_loop_limit(Some("1")), 1);
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_translation_switches_list_only_those_set() {
+        use super::switches_from;
+        assert_eq!(switches_from(|_| None), "");
+        let set = |name: &str| match name {
+            "VICTORY_DEBUG_PS_RED" => Some("1".into()),
+            "VICTORY_NO_LOCKSTEP" => Some("".into()),
+            "VICTORY_DEBUG_ELSEWHERE" => Some("1".into()),
+            _ => None,
+        };
+        assert_eq!(
+            switches_from(set),
+            "VICTORY_DEBUG_PS_RED=1\nVICTORY_NO_LOCKSTEP=\n"
+        );
+    }
+
+    /// Every switch the translator reads from the environment is a translation
+    /// switch (part of the cache key), or one of those that are keyed another
+    /// way or change no translation. A new environment read of a `VICTORY_`
+    /// switch in `emit` fails here until it is put in one of the two lists.
+    #[test]
+    fn every_environment_switch_the_translator_reads_is_keyed() {
+        // Keyed by `loop_limit`; a D3D12 device choice; paths of tools and
+        // test programs.
+        const NOT_TRANSLATION: &[&str] = &[
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_WARP",
+            "VICTORY_PC_DXC",
+            "VICTORY_DXIL",
+        ];
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && !path.to_string_lossy().ends_with("_tests.rs")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit"),
+            &mut paths,
+        );
+        let mut read = Vec::new();
+        for path in &paths {
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let Some(at) = line.find("env::var") else {
+                    continue;
+                };
+                let rest = &line[at..];
+                if let Some(start) = rest.find("\"VICTORY_") {
+                    let name = &rest[start + 1..];
+                    read.push(name[..name.find('"').unwrap()].to_string());
+                }
+            }
+        }
+        assert!(
+            read.iter().any(|n| n == "VICTORY_DEBUG_PS_RED"),
+            "the scan finds the reads: {read:?}"
+        );
+        for name in &read {
+            assert!(
+                TRANSLATION_SWITCHES.contains(&name.as_str())
+                    || NOT_TRANSLATION.contains(&name.as_str()),
+                "{name} is read while translating but is in neither list"
+            );
         }
     }
     use super::container::SigElement;
@@ -1068,15 +1805,16 @@ mod tests {
                     eprintln!("synthetic {case:?} SDK valid bytes={}", dxil.len());
                 }
             } else {
+                // The read reaches the register's entry value: the barycentrics, loaded as
+                // `SV_Barycentrics` (not the overwritten-edge shortcut's undef).
                 eprintln!("synthetic {case:?} {:?}", shader.as_ref().err());
+                let reads_barycentrics = shader.as_ref().is_ok_and(|s| {
+                    let isg1 = Container::parse(&s.dxil).unwrap().part(FourCC::ISG1).unwrap().data.to_vec();
+                    isg1.windows(15).any(|w| w == b"SV_Barycentrics")
+                });
                 assert!(
-                    matches!(
-                        shader,
-                        Err(ShaderError::Unsupported {
-                            what: "barycentrics read directly",
-                            ..
-                        })
-                    ),
+                    reads_barycentrics
+                        || matches!(shader, Err(ShaderError::Unsupported { what: "barycentrics read directly", .. })),
                     "{case:?}"
                 );
             }
@@ -1411,6 +2149,23 @@ mod tests {
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
     /// covers the whole target.
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        mesh_with(prim, &[position], 32, Options::default())
+    }
+
+    /// [`triangle_mesh`] with the per-vertex signature `outputs`, made as `options` say.
+    fn mesh_with(prim: u32, outputs: &[SigElement], vertices: u32, options: Options) -> Result<HostShader, ShaderError> {
         let words = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
@@ -1442,33 +2197,140 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: 32,
-                max_vertices: 32,
+                max_vertices: vertices,
                 max_primitives: 32,
                 topology: 2,
                 lds_bytes: 0,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        let position = SigElement {
-            name: "SV_Position".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0xF,
-            half: false,
-        };
-        let osg1 = container::signature(&[position], false);
+        let osg1 = container::signature(outputs, false);
         let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
         let c = Container::parse(&bytes)?;
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        emit_with(&c, &native, &p, &st, &io, &res, options)
+    }
+
+    /// Metal's vertex record of a mesh program, as its `Total mesh size` refusals of the title's
+    /// programs measure it (128 vertices of 272 bytes: 34816), and with the elements reordered.
+    /// The layouts are (semantic kind, columns) in declaration order.
+    #[test]
+    fn mesh_vertex_records_lose_their_holes_when_reordered() {
+        // Position, three 4-column, two 1-column, a 4-column, 2, 2, 3 x3-column, three
+        // 4-column... as one of the refused programs declares them.
+        let refused: Vec<(u8, u8)> = vec![
+            (3, 4), (0, 4), (0, 4), (0, 1), (0, 1), (0, 4), (0, 2), (0, 2), (0, 3), (0, 3),
+            (0, 3), (0, 4), (0, 4), (0, 3), (0, 3), (0, 3), (0, 3), (0, 3), (0, 4), (0, 4),
+        ];
+        assert_eq!(128 * mesh_record_bytes(&refused), 34816);
+        let order = mesh_record_order(&refused);
+        let mut seen = order.clone();
+        seen.sort();
+        assert_eq!(seen, (0..refused.len()).collect::<Vec<_>>(), "a permutation");
+        let picked: Vec<_> = order.iter().map(|&n| refused[n]).collect();
+        // Packed: 16 + 7 x 16 + 8 x 12 + 2 x 8 + 2 x 4.
+        assert_eq!(mesh_record_bytes(&picked), 248);
+        assert!(128 * mesh_record_bytes(&picked) <= 32768);
+        // Clip distances count before the position and again among the others.
+        assert_eq!(mesh_record_bytes(&[(3, 4), (6, 4), (0, 1)]), 32 + 16 + 4);
+    }
+
+    /// With `Options::mesh_fit` a mesh program still past Metal's 32 KiB leaves out its clip
+    /// distances; one within it keeps them, and without the option every program keeps them.
+    #[test]
+    fn a_mesh_program_past_the_limit_leaves_out_its_clip_distances_when_asked() {
+        // The refused program `1c451759513efb4c` as (kind, columns), packed: 264 bytes a vertex,
+        // 33792 for 128; without its clip distances 248, 31744.
+        let mut refused = vec![(3, 4), (6, 4), (0, 4), (0, 4), (0, 4), (0, 4), (0, 4)];
+        refused.extend([(0, 3); 9]);
+        refused.extend([(0, 2), (0, 2), (0, 1), (0, 1), (0, 1)]);
+        let mut refused: Vec<_> = mesh_record_order(&refused).iter().map(|&n| refused[n]).collect();
+        assert_eq!(mesh_output_bytes(&refused, &[], 128, 128), 33792);
+        refused.retain(|e| e.0 != 6);
+        assert!(mesh_output_bytes(&refused, &[], 128, 128) <= MESH_OUTPUT_LIMIT);
+        let el = |name: &str, index: u32, kind: u8, row: u32| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        // 256 vertices of 32 + 16 + 6 x 16 = 144 bytes: 36864. Without the clip distances,
+        // 16 + 6 x 16 = 112: 28672.
+        let mut outputs = vec![el("SV_Position", 0, 3, 0), el("SV_ClipDistance", 0, 6, 1)];
+        outputs.extend((0..6).map(|n| el("TEXCOORD", n, 0, n + 2)));
+        let clips = |vertices: u32, fit: bool| {
+            let o = Options { mesh_repack: true, mesh_fit: fit, ..Options::default() };
+            let ms = mesh_with(TRIANGLE, &outputs, vertices, o).unwrap();
+            let c = Container::parse(&ms.dxil).unwrap();
+            signature(c.part(FourCC::OSG1).unwrap().data).unwrap().iter().filter(|e| e.kind == 6).count()
+        };
+        assert_eq!(clips(256, false), 1);
+        assert_eq!(clips(256, true), 0);
+        assert_eq!(clips(32, true), 1, "within the limit");
+    }
+
+    /// With `Options::mesh_repack` a mesh program declares its vertex outputs in the order of the
+    /// fewest holes, the position first; without it, in its signature's order.
+    #[test]
+    fn mesh_outputs_are_declared_in_the_order_of_fewest_holes() {
+        let el = |name: &str, index: u32, kind: u8, row: u32, col: u8, cols: u8| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        };
+        // Position 0..16, then 12 bytes at 24, 4 at 36, 16 at 48: 64 bytes. Reordered: 16 at
+        // 16, 4 at 32, 12 at 36: 48.
+        let outputs = [
+            el("SV_Position", 0, 3, 0, 0, 4),
+            el("TEXCOORD", 0, 0, 1, 0, 3),
+            el("TEXCOORD", 1, 0, 1, 3, 1),
+            el("TEXCOORD", 2, 0, 2, 0, 4),
+        ];
+        // The output elements' (kind, columns) in element order, from `PSV0` (`OSG1` lists them
+        // by register).
+        let layout = |o: Options| {
+            let ms = mesh_with(TRIANGLE, &outputs, 32, o).unwrap();
+            let c = Container::parse(&ms.dxil).unwrap();
+            let psv = c.part(FourCC::PSV0).unwrap().data;
+            let u = |at: usize| crate::dxbc::u32_at(psv, at).unwrap() as usize;
+            let info = &psv[4..4 + u(0)];
+            let (ins, outs) = (usize::from(info[28]), usize::from(info[29]));
+            let mut at = 4 + u(0);
+            let bindings = u(at);
+            at += 4 + if bindings > 0 { 4 + bindings * u(at + 4) } else { 0 };
+            at += 4 + u(at);
+            at += 4 + 4 * u(at);
+            let stride = u(at);
+            at += 4;
+            (ins..ins + outs)
+                .map(|n| {
+                    let e = &psv[at + stride * n..];
+                    (e[11], e[10] & 0xF)
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = layout(Options::default());
+        assert_eq!(plain, [(3, 4), (0, 3), (0, 1), (0, 4)]);
+        assert_eq!(mesh_record_bytes(&plain), 64);
+        let repacked = layout(Options { mesh_repack: true, ..Options::default() });
+        assert_eq!(repacked, [(3, 4), (0, 4), (0, 1), (0, 3)]);
+        assert_eq!(mesh_record_bytes(&repacked), 48);
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above

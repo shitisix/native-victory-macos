@@ -971,6 +971,67 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
+/// The `DXIL` part data of a console vertex program with `inputs` and `outputs` as its stage data
+/// lists them, as a stream pipeline's vertex shader container carries it (an `XDAT` index, one
+/// packed `FSSM` blob, its program record and stage data, then the code): for tests and tools that
+/// need a program that is not guessed. Wave64, 32 VGPRs, no root parameters.
+pub fn vertex_part(code: &[u8], inputs: &[VsInput], outputs: &[VsOutput]) -> Vec<u8> {
+    let raw = |u: Usage| match u {
+        Usage::Generic => 6,
+        Usage::ClipDistance => 7,
+        Usage::Other(n) => n,
+    };
+    let mut data = vec![0u8; PS_PATCHES + MRTS * PATCH_BYTES];
+    for mrt in 0..MRTS {
+        let at = PS_PATCHES + mrt * PATCH_BYTES;
+        data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    for (i, e) in inputs.iter().enumerate() {
+        data[VS_INPUTS + 5 * i..][..4].copy_from_slice(&[raw(e.usage), e.row, e.mask, e.vgpr]);
+    }
+    data[VS_INPUT_COUNT..][..4].copy_from_slice(&(inputs.len() as u32).to_le_bytes());
+    for (i, e) in outputs.iter().enumerate() {
+        let flags = u8::from(e.fp16) | u8::from(e.pack2) << 1;
+        data[VS_OUTPUTS + 6 * i..][..6].copy_from_slice(&[raw(e.usage), e.row, e.param, 0, 0, flags]);
+    }
+    data[VS_OUTPUT_COUNT..][..4].copy_from_slice(&(outputs.len() as u32).to_le_bytes());
+    let mut payload = GRAPHICS_SLOT_COUNT.to_le_bytes().to_vec();
+    payload.resize(0x68, 0);
+    for (_, at) in SLOTS {
+        payload[at..at + 8].copy_from_slice(&ABSENT.to_le_bytes());
+    }
+    let vs = SLOTS.iter().find(|s| s.0 == HwStage::Vs).expect("a vertex slot").1;
+    let record = payload.len() as u64;
+    payload[vs..vs + 8].copy_from_slice(&record.to_le_bytes());
+    let code_at = record + RECORD_SIZE + data.len() as u64;
+    payload.extend_from_slice(&code_at.to_le_bytes());
+    payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+    payload.resize(record as usize + RECORD_REGS, 0);
+    payload.extend_from_slice(&(32u32 | 31 << 20).to_le_bytes());
+    payload.extend_from_slice(&data);
+    payload.extend_from_slice(code);
+    let mut fssm = b"FSSM".to_vec();
+    fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+    fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    fssm.extend_from_slice(&payload);
+    let stream = miniz_oxide::deflate::compress_to_vec_zlib(&fssm, 6);
+    let mut blob = b"XBCH".to_vec();
+    blob.extend_from_slice(&XBCH_VERSION.to_le_bytes());
+    blob.extend_from_slice(&(stream.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&stream);
+    let mut out = vec![0u8; XDAT_OFFSET];
+    out.extend_from_slice(b"XDAT");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0x24u32.to_le_bytes());
+    let at = out.len() + 12;
+    for v in [KIND_NATIVE, at as u32, blob.len() as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&blob);
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
