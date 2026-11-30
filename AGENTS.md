@@ -20,6 +20,21 @@ system calls are reimplemented in Rust (`crates/victory-hle`). Its Direct3D 12 w
 7. Commits: one change each, in English, saying what, why and how tested, with numbers. Follow the owner's instruction
    on trailers; this repository's history carries a `Co-Authored-By` trailer for agent-made commits.
 
+## How we work (learned the hard way)
+
+- **Native Apple port first.** For every problem, write the Apple-native design first: unified memory, Metal bindless, MetalFX, hardware RT, QoS/P-cores, `MTLSharedEvent`, `AUSpatialMixer`. Emulating the console faithfully is the fallback.
+- **Build for easy optimisation.** A change is done only when it ships with:
+  - its own counters;
+  - an environment switch for A/B;
+  - a replay or bench path;
+  - per-object ownership (no new global lock);
+  - a visible cost per frame stage.
+- **Cheapest check first.** Before building a fix, run the one measurement that can reject the idea: one run with existing counters, an existing log, or a replay.
+- **Numbers carry provenance:** build, date, method and number of runs. A number from another build is stale.
+  - In game, use at least 5 runs per arm. Run-to-run noise is about 25 %.
+  - Every tool is checked against an independent measure before its numbers are trusted.
+- **Configuration claims come from what actually runs** (build script, binary), not from source defaults.
+
 ## Work order
 
 - **Design before tests.** For a change that touches locks, memory or thread ordering: write the design note
