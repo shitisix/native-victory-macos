@@ -9,11 +9,11 @@ the title's code runs in our own process and its GPU work goes straight to Metal
 </p>
 
 > [!IMPORTANT]
-> **Not playable yet.** No game files are included here, ever. You need your own legally obtained copy.
+> **Playable, but slow** (about 4 fps). No game files are included here, ever. You need your own legally obtained copy.
 
 ## Status, 1 December 2026
 
-The title runs in the open world on Apple Silicon, natively, with no Wine and no Rosetta in the path.
+The title runs in the open world on Apple Silicon, natively, with no Wine and no Rosetta in the path. It is playable with a controller, at the frame rate below.
 
 On an M5 Max, Series X profile, in a fixed open-world scene we use for every measurement, the world now runs at
 4.2 to 4.3 fps in a window, with sound. Yesterday's figure in the same scene was 2.6 to 2.9. The GPU is still the
