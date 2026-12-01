@@ -30,6 +30,21 @@ The direction came partly from other people's work: mandy's Windows numbers show
 Deya012's Metal port confirmed the Metal-native angle, and BareMetalVI's measuring method and shader fallback shaped
 how we test and what we translate.
 
+## What the first per-pass measurement changed
+
+A captured heavy frame was replayed one pass per command buffer and timed on the GPU. One ray-tracing (BVH) compute pass
+is about half of the frame's GPU time; the upscaler is negligible. So the order for speed is: ray tracing off, or Metal's
+hardware ray tracing, then native shaders. MetalFX is still wanted for the Series S black frame, but it is not a speed item.
+
+Done recently: a release race in six host object types (the last reference could skip teardown) and Series X texture tiling
+(it used the Series S pipe count), both with credit to BareMetalVI for the idea; and about 325 fewer refused shaders, with
+translator ideas from BareMetalVI.
+
+Next for shaders: a direct GFX10 to Metal Shading Language translator. The DXIL route is inherited from the Windows
+project and is behind most refusals and part of the GPU cost.
+
+Measurement comes first: an open-world fixed scene, and one bench row per change.
+
 ## Next: a precooked Metal host
 
 Today the host re-derives every frame what never changes. The plan is to cook the static parts once and, per frame, only

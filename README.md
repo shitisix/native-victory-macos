@@ -28,7 +28,10 @@ What changed since the last update:
   mirror and no global lock while recording. In a replay of one captured frame the host time fell by 76 %.
 - **Pipeline prewarm.** Pipelines are built before the world loads, so the first minutes no longer stall on compiles.
 - **Async textures.** Uploads run on the GPU timeline instead of blocking submission.
-- **More shaders translated.** Two branches add translated shaders and shrink the refused list; they are not in one build yet.
+- **More shaders translated.** About 325 fewer shaders are refused now, partly thanks to ideas from BareMetalVI's translator work.
+- **Two correctness fixes.** The last reference to six kinds of host object could be dropped without running its teardown, because of a release race; that is fixed, and the idea came from BareMetalVI. Series X textures were being untiled with the Series S pipe count; that is fixed too.
+- **First per-pass GPU measurement.** On a captured heavy frame, one ray-tracing (BVH) compute pass takes about half of the GPU time, and the upscaler is negligible. So the next speed items are ray tracing off or on Metal's hardware ray tracing, then native shaders. MetalFX is not a speed item.
+- **Measurement.** We are building an open-world fixed scene and a bench row for every change, so speed claims can be compared run to run.
 - **Smoother audio.** A paced output path cut audible gaps (19 to 2 in a test run) and clicks (12.3 to 3.1 per minute), measured on the PCM we send to Core Audio. Not perfect yet.
 
 Known problems, in short (full list in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)):
