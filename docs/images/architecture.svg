@@ -58,8 +58,8 @@
   <rect x="600" y="320" width="250" height="118" class="box" fill="#dcfce7" stroke="#16a34a"/>
   <text x="618" y="348" class="t">Native host (victory-gpu)</text>
   <text x="618" y="370" class="s">D3D12.X command lists,</text>
-  <text x="618" y="388" class="s">descriptors, textures (detile,</text>
-  <text x="618" y="406" class="s">upload), pipelines,</text>
+  <text x="618" y="388" class="s">heap = GPU table (no mirror), textures,</text>
+  <text x="618" y="406" class="s">async uploads, prewarmed pipelines,</text>
   <text x="618" y="424" class="s">submit thread</text>
   <path d="M725 287 V316" class="ln"/>
   <text x="732" y="308" class="l">D3D12.X calls</text>
