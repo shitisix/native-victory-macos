@@ -29,15 +29,15 @@ What changed since the last update:
 - **Pipeline prewarm.** Pipelines are built before the world loads, so the first minutes no longer stall on compiles.
 - **Async textures.** Uploads run on the GPU timeline instead of blocking submission.
 - **More shaders translated.** Two branches add translated shaders and shrink the refused list; they are not in one build yet.
-- **Smoother audio.** The output ring does not underrun; the title's own software mixer is still the heavy part.
+- **Smoother audio.** A paced output path cut audible gaps (19 to 2 in a test run) and clicks (12.3 to 3.1 per minute), measured on the PCM we send to Core Audio. Not perfect yet.
 
 Known problems, in short (full list in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)):
 
 - A crash at world entry in about half of the runs. Root-cause work is in progress.
 - The Series S profile presents a black frame.
 
-This repository is a private working tree built on top of the public
-[Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact. It adds
+This repository builds on the
+[Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact, and adds
 the work listed in [CHANGELOG.md](CHANGELOG.md): speed switches, a sync fix, a GFX10 interpreter and shader judge, a
 frame profiler, capture and replay tools, and the guard that keeps game data out.
 
@@ -59,7 +59,7 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 - Shaders take a detour: GFX10 code is translated to DXIL, then Apple's Metal Shader Converter turns DXIL into Metal.
   A direct GFX10 to Metal IR path does not exist yet, and a few shaders are still refused.
 - A few title functions are not lifted to arm64 yet; reaching one stops the run with a clear trap message.
-- The Series S upscaler (FSR 4) is not replaced by MetalFX yet.
+- The Series X upscaler (FSR 4) is not replaced by MetalFX yet, and the Series S profile still presents a black frame.
 
 ## What we measured and how we attack each problem
 
@@ -73,9 +73,9 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 | Series S black (#3) | Reaches the world (stable configuration), 3.7 fps, GPU busy 23 % | game | Replace FSR 4 with MetalFX at the upscaler's API |
 | Speed (#7) | About 4 fps steady, about 250 ms per frame, GPU bound after the descriptor redesign | in-run A/B | Precooked Metal host, see [docs/ROADMAP.md](docs/ROADMAP.md) |
 
-## Measured status
+## Measured status (older build, 28 to 29 November)
 
-Every number says where it was measured. "Replay" means a captured frame run without the game; "in game" means a real
+This table predates the descriptor redesign; the current figures are in Status at the top. Every number says where it was measured. "Replay" means a captured frame run without the game; "in game" means a real
 run in the world, same session, at least 3 runs per arm.
 
 | Area | State | Evidence |
