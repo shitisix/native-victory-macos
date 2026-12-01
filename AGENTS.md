@@ -74,6 +74,21 @@ shader-cache key).
 - Bulk data (builds, dumps, captures, caches) goes on a data disk, not the system disk. Use `CARGO_TARGET_DIR` per
   branch and share compiled crates with a compiler cache where available.
 
+## How we measure
+
+Order matters, and each step is cheaper than the next:
+
+1. A microbenchmark of just the thing being changed, a few seconds, no game.
+2. The smallest change that does it, behind a switch.
+3. The replay gate: the captured frame must still match, and the host time must move.
+4. Only then a live check: an in-run A/B that flips the switch every 20 seconds or so in one run, or bench rows on a
+   fixed scene with scripted input and at least three runs. A single hand-made run, or a replay number, is not an fps
+   claim. The method follows BareMetalVI's fixed-scene approach.
+
+One pass instead of many: if one replay, microbenchmark or static check answers the question, do that. Use the live
+game only for what only it shows (races, title-side effects), and the fewest runs that decide. Warm shader caches
+before the timed run; a build that changes the shader hash starts with a cold cache.
+
 ## Issues, pull requests and CI
 
 Follow the `issues-and-prs` skill (`.claude/skills/issues-and-prs/SKILL.md`). In short:

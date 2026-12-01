@@ -9,9 +9,32 @@ the title's code runs in our own process and its GPU work goes straight to Metal
 </p>
 
 > [!IMPORTANT]
-> **Not playable yet.** The title boots, loads its story mode and runs in the world on a Mac, but the world is slow
-> (about 2.6 to 3.8 fps, see below) and the picture is not complete. **No game files are included here, ever.** You need
-> your own legally obtained copy of the game.
+> **Not playable yet.** No game files are included here, ever. You need your own legally obtained copy.
+
+## Status, 30 November 2026
+
+The title boots, loads story mode and runs in the world on Apple Silicon, with native arm64 code for the title and no
+Wine or Rosetta in the path. On an M5 Max (Series X profile) the world runs at about 4 fps once every pipeline is built,
+and the frame is now limited by the GPU rather than by our host code. Runs from a cold shader cache, or early in a
+session, measured 1.6 to 3.6 fps, so treat 4 as the steady-state figure and nothing higher.
+
+A frame takes about 250 ms. The console does the same work in under 33 ms. That gap is our translation layer (shaders
+converted twice, descriptors and barriers re-derived from D3D12 rules), not the hardware. Closing it is weeks of ordered
+work, laid out in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+What changed since the last update:
+
+- **Descriptors.** The descriptor heap memory the title writes is now the table the GPU reads. There is no per-frame
+  mirror and no global lock while recording. In a replay of one captured frame the host time fell by 76 %.
+- **Pipeline prewarm.** Pipelines are built before the world loads, so the first minutes no longer stall on compiles.
+- **Async textures.** Uploads run on the GPU timeline instead of blocking submission.
+- **More shaders translated.** Two branches add translated shaders and shrink the refused list; they are not in one build yet.
+- **Smoother audio.** The output ring does not underrun; the title's own software mixer is still the heavy part.
+
+Known problems, in short (full list in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)):
+
+- A crash at world entry in about half of the runs. Root-cause work is in progress.
+- The Series S profile presents a black frame.
 
 This repository is a private working tree built on top of the public
 [Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact. It adds
@@ -46,9 +69,9 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 | Refused shaders (#5) | 4 kinds in game: LDS atomics order (fixed behind a switch), first-lane read across host waves, descriptor read as data, mesh output over 32 KB | game logs | One design note and translator test per kind, oracle verdict before merge |
 | Shader correctness (#6) | Compute: 680 strict / 693 interval pass of 773; pixel: 301 of 386 judged pass | oracle, one captured frame | Triage the 33 large pixel mismatches; judge vertex and mesh shaders |
 | Audio (#2) | Stutter while loading, voices ahead of the picture | game, by ear | Warm-cache run to separate loading from the audio path; XMA timing |
-| Crash with speed switches (#4) | About 1 in 3-4 runs, `image+0x55e56d0`, a title object overwritten; 0 of 8 with the stable configuration | game | Page-watch the object (mprotect) to catch the writer |
+| Crash at world entry (#4) | About half of the runs; a teardown-versus-reader race that our timing exposes; slow configurations never crash | game | Root-cause work in progress |
 | Series S black (#3) | Reaches the world (stable configuration), 3.7 fps, GPU busy 23 % | game | Replace FSR 4 with MetalFX at the upscaler's API |
-| Speed (#7) | ~3.5 fps, CPU bound; title lock ~125 ms per frame; texture uploads ~460 ms of work per second; title code alone ~140 ms | game, profiler | Fix #4 to use the speed switches (377 to 262 ms measured); no-op mirror when unchanged; write tracking for textures |
+| Speed (#7) | About 4 fps steady, about 250 ms per frame, GPU bound after the descriptor redesign | in-run A/B | Precooked Metal host, see [docs/ROADMAP.md](docs/ROADMAP.md) |
 
 ## Measured status
 
@@ -68,7 +91,7 @@ run in the world, same session, at least 3 runs per arm.
 | Graphics shaders (vertex, mesh) | Not judged by the oracle in this tree | not started |
 | Cube maps | Fixed: cube and cube-array views are real cube views, they were bound as 2D arrays and read zeros | oracle; fixed picture in game (environment and reflections) |
 | Series S build | Reaches the world only with the stable configuration (submit thread off) and shows black; the upscaler's pipelines are refused | in game, 3.7 fps, CPU bound: Series S does not help speed |
-| Speed work | Paused | see CHANGELOG 0.2 |
+| Speed work | Active: descriptor redesign done, GPU bound at about 4 fps | in-run A/B, see Status above and [docs/ROADMAP.md](docs/ROADMAP.md) |
 
 The speed gain needs `VICTORY_SUBMIT_THREAD=1`, which still crashes in about 4 of 21 runs. The switches are therefore
 off by default. Speed figures between different sessions, binaries or scenes are not comparable (the same
@@ -113,19 +136,17 @@ Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHA
 
 ## Known issues
 
-- Crash family with `VICTORY_SUBMIT_THREAD=1`: about 4 in 21 runs, a title object's first qword is overwritten shortly
-  after world entry. The sync wait-all bug was one cause and is fixed; a race exposed by concurrency remains. The GPU,
-  HLE memcpy, file, DirectStorage and audio writers were ruled out. With `VICTORY_SUBMIT_THREAD=0` it did not occur in
-  8 of 8 runs, but the host is slower.
+- Crash at world entry, in about half of the runs: a CPU-side race between an object being torn down and job threads
+  that still read it, which our timing exposes. Slow configurations (Rosetta, heavy instrumentation) do not hit it.
+  Root-cause work is in progress.
 - The picture is incomplete: compute shaders that the translator refuses (15 of 773 in the judged frame) leave their
   work undone, and vertex and mesh shaders have not been judged against the interpreter.
-- Series S build: reaches the world only with the stable configuration and shows black (the upscaler passes are refused).
+- Series S build: the presented frame is black (the upscaler passes are refused). MetalFX is planned instead of FSR.
 - Faces/hair glitch intermittently and audio is wrong: see [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for the full list.
-- Speed work is paused.
 - Float edge cases: denormal handling differs from the console in a few shaders (Metal Shader Converter ignores the
   DXIL flush-to-zero mode, so only per-operation flushing works).
 - The unit tests that run translated shaders on the GPU need a Mac with a working Metal device.
-- Only same-session speed comparisons are meaningful; see the measuring rules in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Only same-session or in-run A/B speed comparisons are meaningful; see the measuring rules in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Upstream main after 76f1757f is recorded as merged but its changes are not in the tree (see the TODO in
   [CHANGELOG.md](CHANGELOG.md)).
 
@@ -217,9 +238,10 @@ in (see each commit body): Bahadir (arm64 jump-table recovery, native host, inpu
 | Morf (m0rff), upstream a0fbd51a | List snapshots under the title lock (candidate for the submit-thread crash). |
 | [64bitMango](https://github.com/64bitMango), halfwave50 | Opt-in switch design (`VICTORY_ALIAS_BUFFERS`), and measured evidence that wired GPU memory un-wiring slows submits 3 to 4 times. |
 | ScarlettMac | A patch queue on pragya's tree; read for what it avoided. |
-| [ProjectLeonida](https://github.com/ProjectLeonida) (NotRexed, Mandy) and Mandy-MacOS (coinbaselarper) | RDNA2 hardware measurements used as the model for float edge cases, the ISA coverage metric, and the host-lock write-ups. |
+| [ProjectLeonida](https://github.com/ProjectLeonida) (NotRexed, Mandy) and Mandy-MacOS (coinbaselarper) | RDNA2 hardware measurements used as the model for float edge cases, the ISA coverage metric, and the host-lock write-ups. Mandy's Windows numbers also showed how much a real D3D12 driver absorbs for free, which shaped the precooked-host plan. |
 | kylepelham/El1xr | Picture and shader fix catalogue (D16_INT, LDS_SUBWORD_CAS, SCC_SIGNED_ADD, sample mask). Read, not ported. |
-| [Deya012's macOS Metal port](https://github.com/Deya012/gta6-macos-metal) | Autorelease pools around Metal submits and 16 MiB pool windows. Read, not ported. |
+| [Deya012's macOS Metal port](https://github.com/Deya012/gta6-macos-metal) | Autorelease pools around Metal submits and 16 MiB pool windows; a second Metal-native data point for the direction in the roadmap. Read, not ported. |
+| BareMetalVI | A fixed scene with scripted input and bench rows as the way to measure; a shader fallback path whose idea we followed; and a record of the same world-entry crash on their side. |
 | [jussisma/VIctory-Metal](https://github.com/jussisma/VIctory-Metal) | Rect-list expansion and position export checks. Read, not ported. |
 
 ### Tools and documentation we rely on

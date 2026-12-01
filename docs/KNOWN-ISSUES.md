@@ -7,10 +7,10 @@ were measured.
 | --- | --- | --- |
 | #1 Faces and hair | Intermittent corrupt frames on faces and hair, also after shaders finish compiling | Lead under test (heap defrag shader, `VICTORY_LDS_ORDER_RELAX=1`) |
 | #2 Audio | Choppy sound in the world; TV, phone and radio sound and reverb missing | Output ring never underruns; the title's software spatial mixer is about 97 % of a core; the DSP convolution (missing sound) is being ported |
-| #3 Series S profile | Reaches the world with the stable configuration, screen black | Upscaler passes refused; MetalFX replacement planned |
-| #4 Crash with speed switches | About 1 in 3-4 runs crash with `VICTORY_SUBMIT_THREAD=1` (access violation at `image+0x55e56d0`) | Writer not found yet; stable configuration does not crash (0 of 8) |
+| #3 Series S profile | The presented frame is black | The upscaler passes are refused; MetalFX replacement planned |
+| #4 Crash at world entry | About half of the runs crash shortly after entering the world | A CPU-side race between an object being torn down and job threads that still read it; our timing exposes it, and slow configurations never show it. Root-cause work in progress |
 | #5 Refused shaders | A few compute and mesh shaders are skipped (their work is dropped) | Fixes one by one, each behind a switch |
-| #7 Speed | About 3-4 fps in the world (frame 283-346 ms), host bound | Cause measured: global lock in command recording and per-frame descriptor mirror; native redesign in progress |
+| #7 Speed | About 4 fps steady on an M5 Max, about 250 ms per frame (the console needs under 33 ms) | Now GPU bound: the descriptor redesign removed the host bottleneck. The rest is our translation layer; see the roadmap |
 | - | First world entry with a cold shader cache waits for pipelines (`VICTORY_WAIT_PIPELINES=1`) | Expected; a warm cache starts faster |
 
 | - | Replaying a captured frame on a 24 GB Mac can exhaust wired memory and restart the machine | The replay maps the whole console memory; being changed to map only the ranges in use |
