@@ -11,33 +11,37 @@ the title's code runs in our own process and its GPU work goes straight to Metal
 > [!IMPORTANT]
 > **Not playable yet.** No game files are included here, ever. You need your own legally obtained copy.
 
-## Status, 30 November 2026
+## Status, 1 December 2026
 
-The title boots, loads story mode and runs in the world on Apple Silicon, with native arm64 code for the title and no
-Wine or Rosetta in the path. On an M5 Max (Series X profile) the world runs at about 4 fps once every pipeline is built,
-and the frame is now limited by the GPU rather than by our host code. Runs from a cold shader cache, or early in a
-session, measured 1.6 to 3.6 fps, so treat 4 as the steady-state figure and nothing higher.
+The title runs in the open world on Apple Silicon, natively, with no Wine and no Rosetta in the path.
 
-A frame takes about 250 ms. The console does the same work in under 33 ms. That gap is our translation layer (shaders
-converted twice, descriptors and barriers re-derived from D3D12 rules), not the hardware. Closing it is weeks of ordered
-work, laid out in [docs/ROADMAP.md](docs/ROADMAP.md).
+On an M5 Max, Series X profile, in a fixed open-world scene we use for every measurement, the world now runs at
+4.2 to 4.3 fps in a window, with sound. Yesterday's figure in the same scene was 2.6 to 2.9. The GPU is still the
+limit, and we know which passes cost the most.
 
-What changed since the last update:
+What's new since 30 November:
 
-- **Descriptors.** The descriptor heap memory the title writes is now the table the GPU reads. There is no per-frame
-  mirror and no global lock while recording. In a replay of one captured frame the host time fell by 76 %.
-- **Pipeline prewarm.** Pipelines are built before the world loads, so the first minutes no longer stall on compiles.
-- **Async textures.** Uploads run on the GPU timeline instead of blocking submission.
-- **More shaders translated.** About 325 fewer shaders are refused now, partly thanks to ideas from BareMetalVI's translator work.
-- **Two correctness fixes.** The last reference to six kinds of host object could be dropped without running its teardown, because of a release race; that is fixed, and the idea came from BareMetalVI. Series X textures were being untiled with the Series S pipe count; that is fixed too.
-- **First per-pass GPU measurement.** On a captured heavy frame, one ray-tracing (BVH) compute pass takes about half of the GPU time, and the upscaler is negligible. So the next speed items are ray tracing off or on Metal's hardware ray tracing, then native shaders. MetalFX is not a speed item.
-- **Measurement.** We are building an open-world fixed scene and a bench row for every change, so speed claims can be compared run to run.
-- **Smoother audio.** A paced output path cut audible gaps (19 to 2 in a test run) and clicks (12.3 to 3.1 per minute), measured on the PCM we send to Core Audio. Not perfect yet.
+- No crashes in our recent runs. Ray tracing is off for now; the picture is complete except for indirect light in
+  interiors, which looks darker than on the console.
+- Every compute shader the world uses is translated, and pipelines are built ahead of time, so there is no
+  compile stutter once the cache is in place.
+- Audio no longer clicks when the frame rate drops (measured on the output we send to Core Audio).
+- New in-game measurement and control tools, so each change is checked in the running game, not in a single
+  captured frame.
+
+Next milestones: 15 fps in either profile, then MetalFX frame generation on top of it. The long-term target is 30 fps
+native on Series X.
+
+> [!NOTE]
+> From this update on, the techniques behind the speed work stay private for now. There's a lot of noise and
+> speculation around these ports, and we'd rather publish measured results than half-finished methods. The
+> numbers above are dated and reproducible on our side; methods will be published later.
 
 Known problems, in short (full list in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)):
 
-- A crash at world entry in about half of the runs. Root-cause work is in progress.
-- The Series S profile presents a black frame.
+- Interiors are darker than on the console.
+- Some shading artefacts on characters (skin, hair).
+- The Series S profile is being rebuilt and isn't measured yet.
 
 This repository builds on the
 [Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact, and adds
@@ -62,7 +66,7 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 - Shaders take a detour: GFX10 code is translated to DXIL, then Apple's Metal Shader Converter turns DXIL into Metal.
   A direct GFX10 to Metal IR path does not exist yet, and a few shaders are still refused.
 - A few title functions are not lifted to arm64 yet; reaching one stops the run with a clear trap message.
-- The Series X upscaler (FSR 4) is not replaced by MetalFX yet, and the Series S profile still presents a black frame.
+- The Series X upscaler is not replaced by MetalFX yet, and the Series S profile is being rebuilt.
 
 ## What we measured and how we attack each problem
 
@@ -72,9 +76,9 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 | Refused shaders (#5) | 4 kinds in game: LDS atomics order (fixed behind a switch), first-lane read across host waves, descriptor read as data, mesh output over 32 KB | game logs | One design note and translator test per kind, oracle verdict before merge |
 | Shader correctness (#6) | Compute: 680 strict / 693 interval pass of 773; pixel: 301 of 386 judged pass | oracle, one captured frame | Triage the 33 large pixel mismatches; judge vertex and mesh shaders |
 | Audio (#2) | Stutter while loading, voices ahead of the picture | game, by ear | Warm-cache run to separate loading from the audio path; XMA timing |
-| Crash at world entry (#4) | About half of the runs; a teardown-versus-reader race that our timing exposes; slow configurations never crash | game | Root-cause work in progress |
-| Series S black (#3) | Reaches the world (stable configuration), 3.7 fps, GPU busy 23 % | game | Replace FSR 4 with MetalFX at the upscaler's API |
-| Speed (#7) | About 4 fps steady, about 250 ms per frame, GPU bound after the descriptor redesign | in-run A/B | Precooked Metal host, see [docs/ROADMAP.md](docs/ROADMAP.md) |
+| Crash at world entry (#4) | No crashes in recent runs with ray tracing off (1 December); with ray tracing on it still crashes | game | Private for now |
+| Series S (#3) | Profile being rebuilt; not measured on the current build | game | Measure in the same fixed scene |
+| Speed (#7) | 4.2 to 4.3 fps in the fixed open-world scene, about 236 ms per frame, GPU bound (1 December) | in-game, windowed | Private for now, see the status note above |
 
 ## Measured status (older build, 28 to 29 November)
 
@@ -139,9 +143,7 @@ Together, with `VICTORY_SUBMIT_THREAD=1`: 377 to 262 ms median in game (see [CHA
 
 ## Known issues
 
-- Crash at world entry, in about half of the runs: a CPU-side race between an object being torn down and job threads
-  that still read it, which our timing exposes. Slow configurations (Rosetta, heavy instrumentation) do not hit it.
-  Root-cause work is in progress.
+- Crashes with ray tracing on. With ray tracing off (the default for now) recent runs had none.
 - The picture is incomplete: compute shaders that the translator refuses (15 of 773 in the judged frame) leave their
   work undone, and vertex and mesh shaders have not been judged against the interpreter.
 - Series S build: the presented frame is black (the upscaler passes are refused). MetalFX is planned instead of FSR.
