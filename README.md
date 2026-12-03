@@ -9,28 +9,32 @@ the title's code runs in our own process and its GPU work goes straight to Metal
 </p>
 
 > [!IMPORTANT]
-> **Playable, but slow** (about 4 fps). No game files are included here, ever. You need your own legally obtained copy.
+> **Playable, still slow** (about 13 fps in a window on an M5 Max, Series S profile). No game files are included here, ever. You need your own legally obtained copy.
 
-## Status, 1 December 2026
+## Status, 3 December 2026
 
-The title runs in the open world on Apple Silicon, natively, with no Wine and no Rosetta in the path. It is playable with a controller, at the frame rate below.
+The title runs in the open world on Apple Silicon, natively, with no Wine and no Rosetta in the path. It is playable
+with a controller.
 
-On an M5 Max, Series X profile, in a fixed open-world scene we use for every measurement, the world now runs at
-4.2 to 4.3 fps in a window, with sound. Yesterday's figure in the same scene was 2.6 to 2.9. The GPU is still the
-limit, and we know which passes cost the most.
+Measured on an M5 Max (128 GB), Series S profile, 1280x720 render upscaled with MetalFX, warm shader cache:
 
-What's new since 30 November:
+| Scene | Median fps | 10th percentile | How |
+| --- | --- | --- | --- |
+| Prologue cell, windowed, played with a controller | 13.4 | 10.1 | one 15-minute session |
+| Prologue cell, fixed camera | 13.3 | 10.5 | one 60 s run |
+| Prologue corridor | 10.5 | 8.9 | one 60 s run |
 
-- No crashes in our recent runs. Ray tracing is off for now; the picture is complete except for indirect light in
-  interiors, which looks darker than on the console.
-- Every compute shader the world uses is translated, and pipelines are built ahead of time, so there is no
-  compile stutter once the cache is in place.
-- Audio no longer clicks when the frame rate drops (measured on the output we send to Core Audio).
-- New in-game measurement and control tools, so each change is checked in the running game, not in a single
-  captured frame.
+These are single runs (n=1); the same configuration varies by about 10 % between launches. On 1 December the figure was
+4.2 to 4.3 fps (Series X profile, open-world scene), so the two are not the same measurement.
 
-Next milestones: 15 fps in either profile, then MetalFX frame generation on top of it. The long-term target is 30 fps
-native on Series X.
+What's new since 1 December:
+
+- The prison cell walls, window frame, bunk and posters now have their textures. They were drawn black because the
+  host ran out of texture slots.
+- The Series S profile is back and is now the one we measure.
+- Learned shader pipelines are kept between sessions, so an area that compiled once does not pause again.
+
+Next milestones: steady 15 fps with no pauses, then memory under 16 GB, then 30 fps.
 
 > [!NOTE]
 > From this update on, the techniques behind the speed work stay private for now. There's a lot of noise and
@@ -39,9 +43,11 @@ native on Series X.
 
 Known problems, in short (full list in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)):
 
-- Interiors are darker than on the console.
-- Some shading artefacts on characters (skin, hair).
-- The Series S profile is being rebuilt and isn't measured yet.
+- Memory grows during play (about 2 GB per minute). Long sessions need a lot of RAM; we are fixing it now.
+- Pauses of several seconds the first time a new area is entered, while shaders compile.
+- Interiors lit only by bounced light are darker than on the console.
+- Some faces and skin render dark or speckled, and mouths do not animate in cutscenes.
+- TV and phone screens do not show their video yet.
 
 This repository builds on the
 [Native-Victory-macOS](https://github.com/LakshanSivakumar/Native-Victory-macOS) history, which is kept intact, and adds
@@ -77,8 +83,8 @@ host. No Wine, no CrossOver, no Game Porting Toolkit, no emulator layer between 
 | Shader correctness (#6) | Compute: 680 strict / 693 interval pass of 773; pixel: 301 of 386 judged pass | oracle, one captured frame | Triage the 33 large pixel mismatches; judge vertex and mesh shaders |
 | Audio (#2) | Stutter while loading, voices ahead of the picture | game, by ear | Warm-cache run to separate loading from the audio path; XMA timing |
 | Crash at world entry (#4) | No crashes in recent runs with ray tracing off (1 December); with ray tracing on it still crashes | game | Private for now |
-| Series S (#3) | Profile being rebuilt; not measured on the current build | game | Measure in the same fixed scene |
-| Speed (#7) | 4.2 to 4.3 fps in the fixed open-world scene, about 236 ms per frame, GPU bound (1 December) | in-game, windowed | Private for now, see the status note above |
+| Series S (#3) | Measured profile now: 13.4 fps median in a window, prologue cell (3 December, n=1) | in-game, windowed | More scenes, n>=3 |
+| Speed (#7) | Series S: 13.4 fps cell (windowed), 10.5 fps corridor (3 December, n=1); Series X: 4.2 to 4.3 fps open world (1 December) | in-game | Private for now, see the status note above |
 
 ## Measured status (older build, 28 to 29 November)
 
